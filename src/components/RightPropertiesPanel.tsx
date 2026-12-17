@@ -1,6 +1,14 @@
 import { useState } from "react";
-import { RotateCcw, Sliders, Type, Volume2, VolumeX, Gauge, Wand2 } from "lucide-react";
-import type { TextOverlay, TimelineClip, VideoAdjustments } from "../types/editor";
+import { Play, RotateCcw, Sliders, Type, Volume2, VolumeX, Gauge, Wand2 } from "lucide-react";
+import type {
+  ClipAnimationPreset,
+  TextAnimationPreset,
+  TextOverlay,
+  TimelineClip,
+  TransitionType,
+  VideoAdjustments,
+} from "../types/editor";
+import { ANIMATION_PRESETS, TEXT_ANIMATIONS } from "../utils/animationMath";
 import { formatTimecode } from "../utils/formatters";
 
 interface RightPropertiesPanelProps {
@@ -21,6 +29,7 @@ interface RightPropertiesPanelProps {
     grade: { brightness: number; contrast: number; saturation: number; grayscale: number },
     hook: { title: string; color: string }
   ) => void;
+  onPreviewTransition?: (clipStartTime: number) => void;
 }
 
 type InspectorTab = "adjustments" | "text" | "clip";
@@ -42,6 +51,7 @@ export function RightPropertiesPanel({
   projectTitle,
   scriptContext,
   onApplyAIEnhance,
+  onPreviewTransition,
 }: RightPropertiesPanelProps) {
   const [tab, setTab] = useState<InspectorTab>("adjustments");
   const [colorScope, setColorScope] = useState<"global" | "clip">("global");
@@ -90,7 +100,7 @@ export function RightPropertiesPanel({
   };
 
   return (
-    <aside className="w-[300px] shrink-0 bg-[#11141b] border-l border-white/8 flex flex-col h-full min-h-0">
+    <aside className="w-[300px] shrink-0 bg-[#0d1118]/75 backdrop-blur-md border-l border-white/10 flex flex-col h-full min-h-0">
       {/* Segmented Inspector Tabs */}
       <div className="p-2.5 border-b border-white/8 shrink-0">
         <div className="grid grid-cols-3 gap-1 p-1 bg-[#0b0d11] rounded-md border border-white/8">
@@ -372,6 +382,29 @@ export function RightPropertiesPanel({
               </div>
             </div>
 
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="overlay-anim" className="text-xs text-slate-400">
+                Title Animation
+              </label>
+              <select
+                id="overlay-anim"
+                value={textOverlay.animation ?? "none"}
+                onChange={(e) =>
+                  onUpdateTextOverlay({
+                    ...textOverlay,
+                    animation: e.target.value as TextAnimationPreset,
+                  })
+                }
+                className="bg-[#161a23] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+              >
+                {TEXT_ANIMATIONS.map((anim) => (
+                  <option key={anim.id} value={anim.id}>
+                    {anim.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <label className="flex items-center justify-between bg-[#161a23] border border-white/8 rounded-md p-2.5 cursor-pointer">
               <span className="text-xs text-slate-300">Dark Label Backdrop</span>
               <input
@@ -638,7 +671,7 @@ export function RightPropertiesPanel({
 
                         <div className="flex flex-col gap-1">
                           <label htmlFor="clip-motion" className="text-xs text-slate-400">
-                            Motion
+                            Camera Drift
                           </label>
                           <select
                             id="clip-motion"
@@ -660,6 +693,129 @@ export function RightPropertiesPanel({
                             <option value="none">Static</option>
                           </select>
                         </div>
+
+                        <div className="pt-2 border-t border-white/8 flex flex-col gap-2.5">
+                          <div className="flex flex-col gap-1">
+                            <label htmlFor="clip-anim-preset" className="text-xs text-slate-400">
+                              Clip Animation
+                            </label>
+                            <select
+                              id="clip-anim-preset"
+                              value={selectedClip.animation?.preset ?? "none"}
+                              onChange={(e) =>
+                                onUpdateClip(selectedClip.id, {
+                                  animation: {
+                                    preset: e.target.value as ClipAnimationPreset,
+                                    intensity: selectedClip.animation?.intensity ?? 65,
+                                    speed: selectedClip.animation?.speed ?? 1,
+                                    easing: selectedClip.animation?.easing ?? "smooth",
+                                  },
+                                })
+                              }
+                              className="bg-[#161a23] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+                            >
+                              {ANIMATION_PRESETS.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {(selectedClip.animation?.preset ?? "none") !== "none" && (
+                            <div className="flex flex-col gap-1">
+                              <div className="flex justify-between text-xs">
+                                <span className="text-slate-400">Animation Intensity</span>
+                                <span className="font-mono-tabular text-slate-200">
+                                  {selectedClip.animation?.intensity ?? 65}%
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={15}
+                                max={100}
+                                value={selectedClip.animation?.intensity ?? 65}
+                                onChange={(e) =>
+                                  onUpdateClip(selectedClip.id, {
+                                    animation: {
+                                      preset: selectedClip.animation?.preset ?? "fade-in",
+                                      intensity: Number(e.target.value),
+                                      speed: selectedClip.animation?.speed ?? 1,
+                                      easing: selectedClip.animation?.easing ?? "smooth",
+                                    },
+                                  })
+                                }
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        {selectedClip.track === "video" && (
+                          <div className="pt-2 border-t border-white/8 flex flex-col gap-2.5">
+                            <div className="flex items-center justify-between">
+                              <label htmlFor="clip-transition-in" className="text-xs text-slate-400">
+                                Entry Transition
+                              </label>
+                              {(selectedClip.transitionIn?.type ?? "none") !== "none" &&
+                                onPreviewTransition && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onPreviewTransition(selectedClip.startTime)}
+                                    className="text-[11px] text-cyan-300 hover:text-cyan-200 flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Play className="w-2.5 h-2.5 fill-current" />
+                                    <span>Preview</span>
+                                  </button>
+                                )}
+                            </div>
+                            <select
+                              id="clip-transition-in"
+                              value={selectedClip.transitionIn?.type ?? "none"}
+                              onChange={(e) =>
+                                onUpdateClip(selectedClip.id, {
+                                  transitionIn: {
+                                    type: e.target.value as TransitionType,
+                                    duration: selectedClip.transitionIn?.duration ?? 0.8,
+                                  },
+                                })
+                              }
+                              className="bg-[#161a23] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+                            >
+                              <option value="none">None (Hard Cut)</option>
+                              <option value="crossfade">Crossfade</option>
+                              <option value="slide-left">Slide Left</option>
+                              <option value="slide-right">Slide Right</option>
+                              <option value="zoom-in">Zoom In</option>
+                              <option value="zoom-out">Zoom Out</option>
+                            </select>
+
+                            {(selectedClip.transitionIn?.type ?? "none") !== "none" && (
+                              <div className="flex flex-col gap-1">
+                                <div className="flex justify-between text-xs">
+                                  <span className="text-slate-400">Transition Duration</span>
+                                  <span className="font-mono-tabular text-slate-200">
+                                    {(selectedClip.transitionIn?.duration ?? 0.8).toFixed(1)}s
+                                  </span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0.3}
+                                  max={2.0}
+                                  step={0.1}
+                                  value={selectedClip.transitionIn?.duration ?? 0.8}
+                                  onChange={(e) =>
+                                    onUpdateClip(selectedClip.id, {
+                                      transitionIn: {
+                                        type: selectedClip.transitionIn?.type ?? "crossfade",
+                                        duration: Number(e.target.value),
+                                      },
+                                    })
+                                  }
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })()}

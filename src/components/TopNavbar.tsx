@@ -45,7 +45,7 @@ export function TopNavbar({
   onSignOut,
 }: TopNavbarProps) {
   return (
-    <header className="h-14 shrink-0 bg-[#11141b] border-b border-white/8 px-5 flex items-center justify-between gap-8">
+    <header className="h-14 shrink-0 bg-[#0d1118]/75 backdrop-blur-md border-b border-white/10 px-5 flex items-center justify-between gap-8">
       {/* Zone 1: Single-element Brand Wordmark */}
       <div className="flex items-center gap-2.5 shrink-0">
         <Film className="w-5 h-5 text-cyan-400 shrink-0" aria-hidden="true" />

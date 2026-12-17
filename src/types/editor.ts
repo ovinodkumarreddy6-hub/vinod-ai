@@ -5,6 +5,8 @@ export type ReframeMode = "cover" | "contain-blur";
 export type SidebarTab =
   | "media"
   | "photos"
+  | "slides"
+  | "animate"
   | "voiceover"
   | "subtitles"
   | "script"
@@ -13,6 +15,26 @@ export type SidebarTab =
   | "reframe"
   | "noise-reduction"
   | "music";
+
+export interface SlideExplanation {
+  slideNumber: number;
+  slideTitle: string;
+  keyPoints: string[];
+  narration: string;
+  durationSeconds: number;
+  imageUrl?: string;
+}
+
+export interface TaskExplanation {
+  taskNumber: number;
+  taskTitle: string;
+  priority: "High" | "Medium" | "Low";
+  estimatedEffort: string;
+  steps: string[];
+  explanation: string;
+  narration: string;
+  durationSeconds: number;
+}
 
 export type TrackType = "video" | "overlay" | "audio" | "subtitle";
 
@@ -42,6 +64,45 @@ export interface BackgroundEffect {
   intensity: number; // 0 to 100
 }
 
+export type ClipAnimationPreset =
+  | "none"
+  | "fade-in"
+  | "slide-up"
+  | "slide-left"
+  | "zoom-pop"
+  | "ken-burns"
+  | "bounce-in"
+  | "rotate-in"
+  | "pulse"
+  | "glitch-flash";
+
+export type TextAnimationPreset =
+  | "none"
+  | "fade-up"
+  | "pop-in"
+  | "typewriter"
+  | "slide-left";
+
+export type TransitionType =
+  | "none"
+  | "crossfade"
+  | "slide-left"
+  | "slide-right"
+  | "zoom-in"
+  | "zoom-out";
+
+export interface ClipTransition {
+  type: TransitionType;
+  duration: number; // seconds, 0.3 to 2.0
+}
+
+export interface ClipAnimation {
+  preset: ClipAnimationPreset;
+  intensity: number; // 0 to 100
+  speed: number; // 0.5 to 2.0
+  easing: "smooth" | "snappy" | "bounce";
+}
+
 export interface TextOverlay {
   enabled: boolean;
   text: string;
@@ -49,6 +110,7 @@ export interface TextOverlay {
   color: string;
   position: "top" | "center" | "bottom";
   backdrop: boolean;
+  animation?: TextAnimationPreset;
 }
 
 export interface NoiseReductionSettings {
@@ -93,6 +155,8 @@ export interface TimelineClip {
   sfxKind?: "whoosh" | "chime" | "snap";
   transform?: ClipTransform;
   clipAdjustments?: Partial<VideoAdjustments>;
+  animation?: ClipAnimation;
+  transitionIn?: ClipTransition;
 }
 
 export interface EditorSnapshot {

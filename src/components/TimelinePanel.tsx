@@ -1,10 +1,12 @@
 import { useRef, useState } from "react";
 import {
+  ArrowLeftRight,
   Captions,
   Copy,
   Film,
   Image as ImageIcon,
   Mic,
+  Play,
   Redo2,
   Scissors,
   Trash2,
@@ -12,7 +14,12 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import type { TimelineClip, TrackType } from "../types/editor";
+import type {
+  ClipTransition,
+  TimelineClip,
+  TrackType,
+  TransitionType,
+} from "../types/editor";
 import { formatTimecode } from "../utils/formatters";
 
 interface TimelinePanelProps {
@@ -25,12 +32,23 @@ interface TimelinePanelProps {
   onSelectClip: (id: string | null) => void;
   onSeek: (time: number) => void;
   onMoveClip: (id: string, newStartTime: number) => void;
+  onUpdateClipTransition: (clipId: string, transitionIn: ClipTransition) => void;
+  onPreviewTransition: (clipStartTime: number) => void;
   onSplitAtPlayhead: () => void;
   onDuplicateSelected: () => void;
   onDeleteSelected: () => void;
   onUndo: () => void;
   onRedo: () => void;
 }
+
+const TRANSITION_OPTIONS: Array<{ id: TransitionType; label: string; short: string }> = [
+  { id: "none", label: "None", short: "Cut" },
+  { id: "crossfade", label: "Crossfade", short: "Fade" },
+  { id: "slide-left", label: "Slide Left", short: "Slide L" },
+  { id: "slide-right", label: "Slide Right", short: "Slide R" },
+  { id: "zoom-in", label: "Zoom In", short: "Zoom +" },
+  { id: "zoom-out", label: "Zoom Out", short: "Zoom -" },
+];
 
 const TRACKS: { id: TrackType; label: string; icon: typeof Film }[] = [
   { id: "video", label: "Video", icon: Film },
@@ -49,6 +67,8 @@ export function TimelinePanel({
   onSelectClip,
   onSeek,
   onMoveClip,
+  onUpdateClipTransition,
+  onPreviewTransition,
   onSplitAtPlayhead,
   onDuplicateSelected,
   onDeleteSelected,
@@ -56,6 +76,7 @@ export function TimelinePanel({
   onRedo,
 }: TimelinePanelProps) {
   const [pxPerSec, setPxPerSec] = useState<number>(36);
+  const [openTransitionClipId, setOpenTransitionClipId] = useState<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<{
     kind: "playhead" | "clip";
@@ -123,9 +144,9 @@ export function TimelinePanel({
   }
 
   return (
-    <section className="h-[248px] shrink-0 bg-[#10131a] border-t border-white/8 flex flex-col select-none">
+    <section className="h-[248px] shrink-0 bg-[#0c0f16]/80 backdrop-blur-md border-t border-white/10 flex flex-col select-none">
       {/* Timeline Action Toolbar */}
-      <div className="h-10 shrink-0 px-4 border-b border-white/8 flex items-center justify-between gap-4 bg-[#131720]">
+      <div className="h-10 shrink-0 px-4 border-b border-white/10 flex items-center justify-between gap-4 bg-[#10141d]/80">
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -216,8 +237,8 @@ export function TimelinePanel({
       {/* Track Headers + Scrollable Lanes */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Track Labels Column */}
-        <div className="w-40 shrink-0 bg-[#0e1118] border-r border-white/8 flex flex-col">
-          <div className="h-7 border-b border-white/8 px-3 flex items-center text-[11px] font-mono-tabular text-slate-500">
+        <div className="w-40 shrink-0 bg-[#0a0d13]/85 border-r border-white/10 flex flex-col">
+          <div className="h-7 border-b border-white/10 px-3 flex items-center text-[11px] font-mono-tabular text-slate-400">
             TIMECODE
           </div>
           {TRACKS.map((track) => {
@@ -240,13 +261,13 @@ export function TimelinePanel({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
-          className="flex-1 overflow-x-auto overflow-y-hidden relative bg-[#0b0d11]"
+          className="flex-1 overflow-x-auto overflow-y-hidden relative bg-[#07090e]/65"
         >
           <div className="h-full relative flex flex-col" style={{ width: timelineWidth }}>
             {/* Time Ruler */}
             <div
               onPointerDown={handleRulerPointerDown}
-              className="h-7 shrink-0 border-b border-white/8 relative cursor-ew-resize bg-[#12161f]"
+              className="h-7 shrink-0 border-b border-white/10 relative cursor-ew-resize bg-[#0f131b]/80"
             >
               {ticks.map((sec) => (
                 <div
@@ -259,19 +280,34 @@ export function TimelinePanel({
               ))}
             </div>
 
-            {/* 3 Track Lanes */}
+            {/* 4 Track Lanes */}
             {TRACKS.map((track) => {
-              const trackClips = clips.filter((c) => c.track === track.id);
+              const trackClips = clips
+                .filter((c) => c.track === track.id)
+                .sort((a, b) => a.startTime - b.startTime);
               return (
                 <div
                   key={track.id}
-                  onClick={() => onSelectClip(null)}
+                  onClick={() => {
+                    onSelectClip(null);
+                    setOpenTransitionClipId(null);
+                  }}
                   className="flex-1 border-b border-white/6 relative"
                 >
-                  {trackClips.map((clip) => {
+                  {trackClips.map((clip, idx) => {
                     const isSelected = clip.id === selectedClipId;
                     const left = clip.startTime * pxPerSec;
                     const width = Math.max(24, clip.duration * pxPerSec);
+                    const prevClip = idx > 0 ? trackClips[idx - 1] : null;
+                    const showTransitionSeam =
+                      track.id === "video" &&
+                      prevClip &&
+                      clip.startTime - (prevClip.startTime + prevClip.duration) <= 0.25;
+                    const activeTrans = clip.transitionIn ?? { type: "none", duration: 0.8 };
+                    const hasTrans = activeTrans.type !== "none";
+                    const transWidth = hasTrans
+                      ? Math.min(width * 0.45, Math.max(10, activeTrans.duration * pxPerSec))
+                      : 0;
 
                     let clipBg = "bg-[#1e293b] border-cyan-400/35 text-slate-100";
                     if (clip.track === "overlay") {
@@ -288,26 +324,147 @@ export function TimelinePanel({
                     }
 
                     return (
-                      <div
-                        key={clip.id}
-                        onPointerDown={(e) => handleClipPointerDown(e, clip)}
-                        onClick={(e) => e.stopPropagation()}
-                        style={{ left, width }}
-                        className={`absolute top-1.5 bottom-1.5 rounded border px-2 flex flex-col justify-center overflow-hidden cursor-grab active:cursor-grabbing transition-shadow ${clipBg} ${
-                          isSelected
-                            ? "ring-2 ring-cyan-400 border-cyan-300 z-10"
-                            : "hover:brightness-110"
-                        }`}
-                      >
-                        <div className="text-[11px] font-medium truncate leading-tight">
-                          {clip.track === "subtitle"
-                            ? clip.subtitleText || clip.name
-                            : clip.name}
+                      <div key={clip.id}>
+                        <div
+                          onPointerDown={(e) => handleClipPointerDown(e, clip)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpenTransitionClipId(null);
+                          }}
+                          style={{ left, width }}
+                          className={`absolute top-1.5 bottom-1.5 rounded border px-2 flex flex-col justify-center overflow-hidden cursor-grab active:cursor-grabbing transition-shadow ${clipBg} ${
+                            isSelected
+                              ? "ring-2 ring-cyan-400 border-cyan-300 z-10"
+                              : "hover:brightness-110"
+                          }`}
+                        >
+                          {transWidth > 0 && (
+                            <div
+                              aria-hidden="true"
+                              style={{ width: transWidth }}
+                              className="absolute left-0 top-0 bottom-0 bg-gradient-to-r from-cyan-400/30 to-transparent pointer-events-none"
+                            />
+                          )}
+                          <div className="text-[11px] font-medium truncate leading-tight relative">
+                            {clip.track === "subtitle"
+                              ? clip.subtitleText || clip.name
+                              : clip.name}
+                          </div>
+                          <div className="text-[10px] opacity-65 font-mono-tabular truncate relative">
+                            {clip.duration.toFixed(1)}s
+                            {clip.speed !== 1 ? ` · ${clip.speed}x` : ""}
+                            {hasTrans
+                              ? ` · ${TRANSITION_OPTIONS.find((t) => t.id === activeTrans.type)?.short ?? activeTrans.type}`
+                              : ""}
+                          </div>
                         </div>
-                        <div className="text-[10px] opacity-65 font-mono-tabular truncate">
-                          {clip.duration.toFixed(1)}s
-                          {clip.speed !== 1 ? ` · ${clip.speed}x` : ""}
-                        </div>
+
+                        {showTransitionSeam && (
+                          <div
+                            style={{ left }}
+                            className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 z-30"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSelectClip(clip.id);
+                                setOpenTransitionClipId((cur) =>
+                                  cur === clip.id ? null : clip.id
+                                );
+                              }}
+                              title={
+                                hasTrans
+                                  ? `Transition: ${activeTrans.type} (${activeTrans.duration}s)`
+                                  : "Add transition between clips"
+                              }
+                              className={`h-5 px-1.5 rounded border text-[10px] font-medium flex items-center gap-1 cursor-pointer transition-colors ${
+                                hasTrans
+                                  ? "bg-cyan-400 text-slate-950 border-cyan-300"
+                                  : "bg-[#161a23] text-slate-300 border-white/20 hover:border-cyan-400 hover:text-cyan-300"
+                              }`}
+                            >
+                              <ArrowLeftRight className="w-2.5 h-2.5" aria-hidden="true" />
+                              {hasTrans && (
+                                <span className="leading-none whitespace-nowrap">
+                                  {TRANSITION_OPTIONS.find((t) => t.id === activeTrans.type)?.short}
+                                </span>
+                              )}
+                            </button>
+
+                            {openTransitionClipId === clip.id && (
+                              <div className="absolute left-1/2 -translate-x-1/2 top-7 w-52 bg-[#11151d] border border-white/15 rounded-lg p-2.5 shadow-2xl flex flex-col gap-2 z-40">
+                                <div className="flex items-center justify-between text-[11px]">
+                                  <span className="font-semibold text-slate-100">
+                                    Cut Transition
+                                  </span>
+                                  {hasTrans && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onPreviewTransition(clip.startTime);
+                                        setOpenTransitionClipId(null);
+                                      }}
+                                      className="text-cyan-300 hover:text-cyan-200 flex items-center gap-1 cursor-pointer font-medium"
+                                    >
+                                      <Play className="w-2.5 h-2.5 fill-current" />
+                                      <span>Preview</span>
+                                    </button>
+                                  )}
+                                </div>
+
+                                <div className="grid grid-cols-2 gap-1">
+                                  {TRANSITION_OPTIONS.map((opt) => (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateClipTransition(clip.id, {
+                                          type: opt.id,
+                                          duration: activeTrans.duration || 0.8,
+                                        })
+                                      }
+                                      className={`py-1 px-2 rounded text-[11px] text-left cursor-pointer transition-colors ${
+                                        activeTrans.type === opt.id
+                                          ? "bg-cyan-400 text-slate-950 font-semibold"
+                                          : "bg-[#1a1f2b] text-slate-300 hover:text-white"
+                                      }`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  ))}
+                                </div>
+
+                                {hasTrans && (
+                                  <div className="flex items-center justify-between gap-1 pt-1 border-t border-white/10">
+                                    <span className="text-[10px] text-slate-400">Duration</span>
+                                    <div className="flex items-center gap-1">
+                                      {[0.5, 0.8, 1.2].map((dur) => (
+                                        <button
+                                          key={dur}
+                                          type="button"
+                                          onClick={() =>
+                                            onUpdateClipTransition(clip.id, {
+                                              type: activeTrans.type,
+                                              duration: dur,
+                                            })
+                                          }
+                                          className={`px-1.5 py-0.5 rounded text-[10px] font-mono-tabular cursor-pointer ${
+                                            Math.abs((activeTrans.duration || 0.8) - dur) < 0.05
+                                              ? "bg-cyan-400/20 text-cyan-300"
+                                              : "text-slate-400 hover:text-slate-200"
+                                          }`}
+                                        >
+                                          {dur}s
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}

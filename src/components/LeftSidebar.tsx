@@ -11,25 +11,35 @@ import {
   Music,
   Play,
   Plus,
+  Presentation,
   Ratio,
   Scissors,
+  Sparkles,
   Square,
   Upload,
   Volume2,
   Wand2,
+  X,
 } from "lucide-react";
 import type {
   AspectRatio,
   BackgroundEffect,
+  ClipAnimation,
+  ClipAnimationPreset,
   MediaItem,
   MusicPresetId,
   NoiseReductionSettings,
   ReframeMode,
   SidebarTab,
+  SlideExplanation,
+  TaskExplanation,
+  TextAnimationPreset,
   TimelineClip,
 } from "../types/editor";
+import { ANIMATION_PRESETS, TEXT_ANIMATIONS } from "../utils/animationMath";
 import { MUSIC_PRESETS, audioEngine, speakText, stopSpeech } from "../utils/audioEngine";
 import { formatTimecode } from "../utils/formatters";
+import { renderSlideCardDataUrl, renderTaskCardDataUrl } from "../utils/slideRenderer";
 
 interface LeftSidebarProps {
   activeTab: SidebarTab;
@@ -84,6 +94,29 @@ interface LeftSidebarProps {
     duration: number,
     motion: "none" | "zoom-in" | "zoom-out" | "pan-left"
   ) => void;
+  // Slides & Tasks AI
+  onBuildSlidesOnTimeline: (
+    deckTitle: string,
+    slides: Array<SlideExplanation & { resolvedUrl: string }>,
+    syncSubtitles: boolean,
+    itemLabel?: "Slide" | "Task"
+  ) => void;
+  onAddSingleSlideToTimeline: (
+    slide: SlideExplanation & { resolvedUrl: string },
+    itemLabel?: "Slide" | "Task"
+  ) => void;
+  // AI Animation Studio
+  selectedClip: TimelineClip | null;
+  textOverlayText: string;
+  textOverlayAnimation: TextAnimationPreset;
+  onApplyClipAnimation: (clipId: string, animation: ClipAnimation) => void;
+  onApplyAnimationToAllVisualClips: (animation: ClipAnimation) => void;
+  onApplyAIChoreography: (
+    clipAnimations: Array<{ clipId: string; animation: ClipAnimation }>,
+    textAnimation: TextAnimationPreset
+  ) => void;
+  onChangeTextAnimation: (anim: TextAnimationPreset) => void;
+  onPreviewFromStart: () => void;
   // AI Music & SFX
   onAddMusicPresetToTimeline: (presetId: Exclude<MusicPresetId, "none">, volume: number) => void;
   onAddSfxToTimeline: (kind: "whoosh" | "chime" | "snap") => void;
@@ -92,6 +125,8 @@ interface LeftSidebarProps {
 const RAIL_ITEMS: { id: SidebarTab; label: string; icon: typeof FolderUp }[] = [
   { id: "media", label: "Media", icon: FolderUp },
   { id: "photos", label: "Photos", icon: ImageIcon },
+  { id: "slides", label: "Files AI", icon: Presentation },
+  { id: "animate", label: "Animate", icon: Sparkles },
   { id: "voiceover", label: "Voiceover", icon: Mic },
   { id: "subtitles", label: "Subtitles", icon: Captions },
   { id: "script", label: "Script AI", icon: FileText },
@@ -129,16 +164,74 @@ export function LeftSidebar({
   noiseReduction,
   onUpdateNoiseReduction,
   onAddPhotoToTimeline,
+  onBuildSlidesOnTimeline,
+  onAddSingleSlideToTimeline,
+  selectedClip,
+  textOverlayText,
+  textOverlayAnimation,
+  onApplyClipAnimation,
+  onApplyAnimationToAllVisualClips,
+  onApplyAIChoreography,
+  onChangeTextAnimation,
+  onPreviewFromStart,
   onAddMusicPresetToTimeline,
   onAddSfxToTimeline,
 }: LeftSidebarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const slideInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [isDraggingSlides, setIsDraggingSlides] = useState(false);
   const [photoDuration, setPhotoDuration] = useState<number>(4);
   const [photoMotion, setPhotoMotion] = useState<
     "none" | "zoom-in" | "zoom-out" | "pan-left"
   >("zoom-in");
+
+  // AI Animation Studio state
+  const [animPrompt, setAnimPrompt] = useState<string>(
+    "Smooth cinematic reveals with energetic zoom pops on key moments"
+  );
+  const [animEnergy, setAnimEnergy] = useState<"subtle" | "balanced" | "dynamic">("balanced");
+  const [isAnimatingAI, setIsAnimatingAI] = useState(false);
+  const [animError, setAnimError] = useState("");
+  const [animPlan, setAnimPlan] = useState<{
+    planName: string;
+    summary: string;
+    items: Array<{ clipId: string; clipName: string; preset: string; reason: string }>;
+  } | null>(null);
+  const [manualPreset, setManualPreset] = useState<ClipAnimationPreset>("zoom-pop");
+  const [manualIntensity, setManualIntensity] = useState<number>(65);
+  const [manualSpeed, setManualSpeed] = useState<number>(1.0);
+  const [manualEasing, setManualEasing] = useState<ClipAnimation["easing"]>("smooth");
+
+  // Slides & Tasks AI state
+  const [fileExplainMode, setFileExplainMode] = useState<"slides" | "tasks">("tasks");
+  const [slideFiles, setSlideFiles] = useState<
+    Array<{
+      id: string;
+      name: string;
+      mimeType: string;
+      sizeLabel: string;
+      base64?: string;
+      textContent?: string;
+      previewUrl?: string;
+    }>
+  >([]);
+  const [slideDetailLevel, setSlideDetailLevel] = useState<"concise" | "detailed">("concise");
+  const [slideTone, setSlideTone] = useState<string>("clear and educational");
+  const [taskLanguage, setTaskLanguage] = useState<string>("English");
+  const [isExplainingSlides, setIsExplainingSlides] = useState(false);
+  const [isBuildingSlides, setIsBuildingSlides] = useState(false);
+  const [slidesError, setSlidesError] = useState("");
+  const [slidesStatus, setSlidesStatus] = useState("");
+  const [deckTitle, setDeckTitle] = useState("");
+  const [explainedSlides, setExplainedSlides] = useState<SlideExplanation[]>([]);
+  const [taskSummaryTitle, setTaskSummaryTitle] = useState("");
+  const [taskOverview, setTaskOverview] = useState("");
+  const [explainedTasks, setExplainedTasks] = useState<TaskExplanation[]>([]);
+  const [syncSlideSubtitles, setSyncSlideSubtitles] = useState(true);
+  const [speakingSlideNum, setSpeakingSlideNum] = useState<number | null>(null);
+  const [speakingTaskNum, setSpeakingTaskNum] = useState<number | null>(null);
 
   // Voiceover local state
   const [voiceEngine, setVoiceEngine] = useState<"ai" | "browser">("ai");
@@ -343,12 +436,351 @@ export function LeftSidebar({
     }
   };
 
+  const readFileAsBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = String(reader.result || "");
+        const commaIdx = result.indexOf(",");
+        resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+      };
+      reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+
+  const handleSelectSlideFiles = async (files: FileList | File[]) => {
+    setSlidesError("");
+    setSlidesStatus("");
+    const list = Array.from(files).slice(0, 12);
+    const parsed: typeof slideFiles = [];
+
+    for (const file of list) {
+      const lower = file.name.toLowerCase();
+      const sizeKb = Math.max(1, Math.round(file.size / 1024));
+      const sizeLabel =
+        sizeKb >= 1024 ? `${(sizeKb / 1024).toFixed(1)} MB` : `${sizeKb} KB`;
+      const id = `${file.name}-${file.size}-${Math.random().toString(36).slice(2, 7)}`;
+
+      if (file.type === "application/pdf" || lower.endsWith(".pdf")) {
+        const base64 = await readFileAsBase64(file);
+        parsed.push({
+          id,
+          name: file.name,
+          mimeType: "application/pdf",
+          sizeLabel,
+          base64,
+        });
+      } else if (file.type.startsWith("image/")) {
+        const base64 = await readFileAsBase64(file);
+        parsed.push({
+          id,
+          name: file.name,
+          mimeType: file.type,
+          sizeLabel,
+          base64,
+          previewUrl: URL.createObjectURL(file),
+        });
+      } else if (
+        file.type.startsWith("text/") ||
+        lower.endsWith(".txt") ||
+        lower.endsWith(".md") ||
+        lower.endsWith(".csv") ||
+        lower.endsWith(".json")
+      ) {
+        const textContent = await file.text();
+        parsed.push({
+          id,
+          name: file.name,
+          mimeType: file.type || "text/plain",
+          sizeLabel,
+          textContent,
+        });
+      } else {
+        setSlidesError(
+          `"${file.name}" is not supported directly. Upload PDF, slide images (PNG/JPG/WebP), or TXT/MD files.`
+        );
+      }
+    }
+
+    if (parsed.length > 0) {
+      setSlideFiles((prev) => [...prev, ...parsed].slice(0, 12));
+    }
+  };
+
+  const handleExplainSlides = async () => {
+    if (slideFiles.length === 0) return;
+    setIsExplainingSlides(true);
+    setSlidesError("");
+    setSlidesStatus("");
+    try {
+      const res = await fetch("/api/ai/explain-slides", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          files: slideFiles.map((f) => ({
+            name: f.name,
+            mimeType: f.mimeType,
+            base64: f.base64,
+            textContent: f.textContent,
+          })),
+          detailLevel: slideDetailLevel,
+          tone: slideTone,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to explain slides.");
+      }
+
+      const imageFiles = slideFiles.filter((f) => f.previewUrl);
+      const rawSlides = Array.isArray(data.slides)
+        ? (data.slides as SlideExplanation[])
+        : [];
+      const enriched = rawSlides.map((slide, idx) => ({
+        ...slide,
+        imageUrl:
+          imageFiles.length === rawSlides.length
+            ? imageFiles[idx]?.previewUrl
+            : imageFiles.length === 1 && rawSlides.length === 1
+              ? imageFiles[0]?.previewUrl
+              : undefined,
+      }));
+
+      setDeckTitle(String(data.deckTitle || "Slide Walkthrough"));
+      setExplainedSlides(enriched);
+      setSlidesStatus(`Explained ${enriched.length} slide(s).`);
+    } catch (err: unknown) {
+      setSlidesError(
+        err instanceof Error ? err.message : "Could not explain uploaded files."
+      );
+    } finally {
+      setIsExplainingSlides(false);
+    }
+  };
+
+  const handleBuildFullSlideVideo = async () => {
+    if (explainedSlides.length === 0) return;
+    setIsBuildingSlides(true);
+    try {
+      const resolvedSlides = await Promise.all(
+        explainedSlides.map(async (slide) => ({
+          ...slide,
+          resolvedUrl:
+            slide.imageUrl ||
+            (await renderSlideCardDataUrl(slide, deckTitle || "Presentation")),
+        }))
+      );
+      onBuildSlidesOnTimeline(
+        deckTitle || "Slide Presentation",
+        resolvedSlides,
+        syncSlideSubtitles
+      );
+      setSlidesStatus(
+        `Added ${resolvedSlides.length} explained slides, voiceover, and captions to the timeline.`
+      );
+    } finally {
+      setIsBuildingSlides(false);
+    }
+  };
+
+  const handleAddSingleSlide = async (slide: SlideExplanation) => {
+    const resolvedUrl =
+      slide.imageUrl ||
+      (await renderSlideCardDataUrl(slide, deckTitle || "Presentation"));
+    onAddSingleSlideToTimeline({ ...slide, resolvedUrl });
+    setSlidesStatus(`Added Slide ${slide.slideNumber} to timeline.`);
+  };
+
+  const handleToggleSlideSpeech = (slide: SlideExplanation) => {
+    if (speakingSlideNum === slide.slideNumber) {
+      stopSpeech();
+      setSpeakingSlideNum(null);
+      return;
+    }
+    setSpeakingTaskNum(null);
+    setSpeakingSlideNum(slide.slideNumber);
+    speakText({
+      text: slide.narration,
+      onEnd: () => setSpeakingSlideNum(null),
+    });
+  };
+
+  const handleExplainTasks = async () => {
+    if (slideFiles.length === 0) return;
+    setIsExplainingSlides(true);
+    setSlidesError("");
+    setSlidesStatus("");
+    try {
+      const res = await fetch("/api/ai/explain-tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          files: slideFiles.map((f) => ({
+            name: f.name,
+            mimeType: f.mimeType,
+            base64: f.base64,
+            textContent: f.textContent,
+          })),
+          detailLevel: slideDetailLevel,
+          language: taskLanguage,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to explain tasks.");
+      }
+
+      const rawTasks = Array.isArray(data.tasks)
+        ? (data.tasks as TaskExplanation[])
+        : [];
+      setTaskSummaryTitle(String(data.summaryTitle || "Task Action Plan"));
+      setTaskOverview(String(data.overview || ""));
+      setExplainedTasks(rawTasks);
+      setSlidesStatus(`Extracted and explained ${rawTasks.length} task(s).`);
+    } catch (err: unknown) {
+      setSlidesError(
+        err instanceof Error ? err.message : "Could not explain tasks from files."
+      );
+    } finally {
+      setIsExplainingSlides(false);
+    }
+  };
+
+  const handleBuildFullTaskVideo = async () => {
+    if (explainedTasks.length === 0) return;
+    setIsBuildingSlides(true);
+    try {
+      const title = taskSummaryTitle || "Task Action Plan";
+      const resolvedTasks = await Promise.all(
+        explainedTasks.map(async (task) => ({
+          slideNumber: task.taskNumber,
+          slideTitle: task.taskTitle,
+          keyPoints: task.steps,
+          narration: task.narration,
+          durationSeconds: task.durationSeconds,
+          resolvedUrl: await renderTaskCardDataUrl(task, title),
+        }))
+      );
+      onBuildSlidesOnTimeline(title, resolvedTasks, syncSlideSubtitles, "Task");
+      setSlidesStatus(
+        `Added ${resolvedTasks.length} task cards, spoken explanations, and captions to the timeline.`
+      );
+    } finally {
+      setIsBuildingSlides(false);
+    }
+  };
+
+  const handleAddSingleTask = async (task: TaskExplanation) => {
+    const title = taskSummaryTitle || "Task Action Plan";
+    const resolvedUrl = await renderTaskCardDataUrl(task, title);
+    onAddSingleSlideToTimeline(
+      {
+        slideNumber: task.taskNumber,
+        slideTitle: task.taskTitle,
+        keyPoints: task.steps,
+        narration: task.narration,
+        durationSeconds: task.durationSeconds,
+        resolvedUrl,
+      },
+      "Task"
+    );
+    setSlidesStatus(`Added Task ${task.taskNumber} to timeline.`);
+  };
+
+  const handleToggleTaskSpeech = (task: TaskExplanation) => {
+    if (speakingTaskNum === task.taskNumber) {
+      stopSpeech();
+      setSpeakingTaskNum(null);
+      return;
+    }
+    setSpeakingSlideNum(null);
+    setSpeakingTaskNum(task.taskNumber);
+    speakText({
+      text: task.narration,
+      onEnd: () => setSpeakingTaskNum(null),
+    });
+  };
+
+  const handleAIChoreograph = async () => {
+    const visualClips = timelineClips.filter(
+      (c) => c.track === "video" || c.track === "overlay"
+    );
+    if (visualClips.length === 0) {
+      setAnimError("Add at least one video or photo clip to the timeline first.");
+      return;
+    }
+    setIsAnimatingAI(true);
+    setAnimError("");
+    try {
+      const res = await fetch("/api/ai/animate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: animPrompt,
+          energy: animEnergy,
+          textOverlayText,
+          clips: visualClips.map((c) => ({
+            id: c.id,
+            name: c.name,
+            track: c.track,
+            clipKind: c.clipKind,
+            duration: c.duration,
+          })),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Could not generate AI animations.");
+      }
+
+      const rawAnims = Array.isArray(data.clipAnimations)
+        ? (data.clipAnimations as Array<{
+            clipId: string;
+            preset: ClipAnimationPreset;
+            intensity: number;
+            speed: number;
+            easing: ClipAnimation["easing"];
+            reason: string;
+          }>)
+        : [];
+
+      onApplyAIChoreography(
+        rawAnims.map((item) => ({
+          clipId: item.clipId,
+          animation: {
+            preset: item.preset,
+            intensity: Math.max(15, Math.min(100, Number(item.intensity) || 65)),
+            speed: Math.max(0.5, Math.min(2, Number(item.speed) || 1)),
+            easing: item.easing || "smooth",
+          },
+        })),
+        (data.textAnimation as TextAnimationPreset) || "fade-up"
+      );
+
+      setAnimPlan({
+        planName: String(data.planName || "AI Motion Plan"),
+        summary: String(data.summary || ""),
+        items: rawAnims.map((item) => ({
+          clipId: item.clipId,
+          clipName:
+            visualClips.find((vc) => vc.id === item.clipId)?.name ?? "Visual Clip",
+          preset: item.preset,
+          reason: item.reason,
+        })),
+      });
+    } catch (err: unknown) {
+      setAnimError(err instanceof Error ? err.message : "AI Animation failed.");
+    } finally {
+      setIsAnimatingAI(false);
+    }
+  };
+
   return (
-    <aside className="w-[340px] shrink-0 bg-[#11141b] border-r border-white/8 flex h-full min-h-0">
+    <aside className="w-[340px] shrink-0 bg-[#0d1118]/75 backdrop-blur-md border-r border-white/10 flex h-full min-h-0">
       {/* Left Icon Rail */}
       <nav
         aria-label="AI Studio Tools"
-        className="w-[68px] shrink-0 bg-[#0d1016] border-r border-white/8 flex flex-col items-center py-2 gap-1 overflow-y-auto"
+        className="w-[68px] shrink-0 bg-[#090c11]/80 border-r border-white/10 flex flex-col items-center py-2 gap-1 overflow-y-auto"
       >
         {RAIL_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -616,6 +1048,764 @@ export function LeftSidebar({
                       </div>
                     </div>
                   ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === "slides" && (
+          <div className="flex flex-col gap-3.5">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-slate-100">
+                File Explainer AI
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Upload PDFs, images, or notes to explain tasks or slides
+              </p>
+            </div>
+
+            {/* Mode Switcher */}
+            <div className="grid grid-cols-2 gap-1 p-1 bg-[#0b0d11] rounded-md border border-white/8">
+              <button
+                type="button"
+                onClick={() => {
+                  setFileExplainMode("tasks");
+                  setSlidesError("");
+                  setSlidesStatus("");
+                }}
+                className={`py-1.5 px-2 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  fileExplainMode === "tasks"
+                    ? "bg-[#1b202b] text-cyan-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Explain Tasks
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFileExplainMode("slides");
+                  setSlidesError("");
+                  setSlidesStatus("");
+                }}
+                className={`py-1.5 px-2 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  fileExplainMode === "slides"
+                    ? "bg-[#1b202b] text-cyan-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Slide by Slide
+              </button>
+            </div>
+
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDraggingSlides(true);
+              }}
+              onDragLeave={() => setIsDraggingSlides(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDraggingSlides(false);
+                if (e.dataTransfer.files?.length) {
+                  void handleSelectSlideFiles(e.dataTransfer.files);
+                }
+              }}
+              onClick={() => slideInputRef.current?.click()}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  slideInputRef.current?.click();
+                }
+              }}
+              className={`border border-dashed rounded-lg p-3.5 flex flex-col items-center justify-center text-center gap-1.5 cursor-pointer transition-colors ${
+                isDraggingSlides
+                  ? "border-cyan-400 bg-cyan-400/8"
+                  : "border-white/15 bg-[#161a23] hover:border-cyan-400/60"
+              }`}
+            >
+              <Presentation className="w-5 h-5 text-cyan-400" aria-hidden="true" />
+              <span className="text-xs font-medium text-slate-200">
+                Drop file or click to upload
+              </span>
+              <span className="text-[11px] text-slate-400">
+                PDF · PNG / JPG · TXT / MD / CSV
+              </span>
+              <input
+                ref={slideInputRef}
+                type="file"
+                multiple
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,.json,application/pdf,image/*,text/*"
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    void handleSelectSlideFiles(e.target.files);
+                    e.target.value = "";
+                  }
+                }}
+              />
+            </div>
+
+            {slideFiles.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>Uploaded Files</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSlideFiles([]);
+                      setExplainedSlides([]);
+                      setDeckTitle("");
+                      setExplainedTasks([]);
+                      setTaskSummaryTitle("");
+                      setTaskOverview("");
+                      setSlidesStatus("");
+                    }}
+                    className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                  >
+                    Clear all
+                  </button>
+                </div>
+                {slideFiles.map((f) => (
+                  <div
+                    key={f.id}
+                    className="bg-[#161a23] border border-white/8 rounded-md px-2.5 py-1.5 flex items-center gap-2"
+                  >
+                    {f.previewUrl ? (
+                      <img
+                        src={f.previewUrl}
+                        alt={f.name}
+                        className="w-8 h-6 rounded object-cover border border-white/8 shrink-0"
+                      />
+                    ) : (
+                      <FileText className="w-4 h-4 text-cyan-400 shrink-0" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs text-slate-200 truncate">{f.name}</p>
+                      <p className="text-[10px] text-slate-400 font-mono-tabular">{f.sizeLabel}</p>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${f.name}`}
+                      onClick={() =>
+                        setSlideFiles((prev) => prev.filter((item) => item.id !== f.id))
+                      }
+                      className="p-1 text-slate-400 hover:text-rose-400 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="flex flex-col gap-1">
+                <label htmlFor="slide-depth" className="text-xs text-slate-400">
+                  Detail
+                </label>
+                <select
+                  id="slide-depth"
+                  value={slideDetailLevel}
+                  onChange={(e) =>
+                    setSlideDetailLevel(e.target.value as "concise" | "detailed")
+                  }
+                  className="bg-[#161a23] border border-white/10 rounded-md px-2 py-1.5 text-xs text-slate-200 focus:outline-none"
+                >
+                  <option value="concise">Concise</option>
+                  <option value="detailed">Detailed</option>
+                </select>
+              </div>
+              {fileExplainMode === "tasks" ? (
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="task-lang" className="text-xs text-slate-400">
+                    Explain In
+                  </label>
+                  <select
+                    id="task-lang"
+                    value={taskLanguage}
+                    onChange={(e) => setTaskLanguage(e.target.value)}
+                    className="bg-[#161a23] border border-white/10 rounded-md px-2 py-1.5 text-xs text-slate-200 focus:outline-none"
+                  >
+                    <option value="English">English</option>
+                    <option value="Hindi">Hindi</option>
+                    <option value="Telugu">Telugu</option>
+                    <option value="Spanish">Spanish</option>
+                    <option value="French">French</option>
+                    <option value="German">German</option>
+                    <option value="Japanese">Japanese</option>
+                  </select>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="slide-tone" className="text-xs text-slate-400">
+                    Style
+                  </label>
+                  <select
+                    id="slide-tone"
+                    value={slideTone}
+                    onChange={(e) => setSlideTone(e.target.value)}
+                    className="bg-[#161a23] border border-white/10 rounded-md px-2 py-1.5 text-xs text-slate-200 focus:outline-none"
+                  >
+                    <option value="clear and educational">Educational</option>
+                    <option value="executive pitch">Executive Pitch</option>
+                    <option value="engaging creator walkthrough">Creator Walkthrough</option>
+                  </select>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                void (fileExplainMode === "tasks"
+                  ? handleExplainTasks()
+                  : handleExplainSlides())
+              }
+              disabled={slideFiles.length === 0 || isExplainingSlides}
+              className="w-full py-2 px-4 rounded-md bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors"
+            >
+              <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                {isExplainingSlides
+                  ? fileExplainMode === "tasks"
+                    ? "Extracting Tasks..."
+                    : "Analyzing Slides..."
+                  : fileExplainMode === "tasks"
+                    ? "Explain Tasks from File"
+                    : "Explain Slide by Slide"}
+              </span>
+            </button>
+
+            {slidesError && (
+              <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-md p-2.5">
+                {slidesError}
+              </p>
+            )}
+
+            {slidesStatus && (
+              <p className="text-xs text-cyan-300">{slidesStatus}</p>
+            )}
+
+            {fileExplainMode === "tasks" && explainedTasks.length > 0 && (
+              <div className="flex flex-col gap-3 pt-2 border-t border-white/8">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-100 truncate">
+                    {taskSummaryTitle}
+                  </span>
+                  <span className="text-[11px] font-mono-tabular text-slate-400 shrink-0">
+                    {explainedTasks.length} tasks
+                  </span>
+                </div>
+
+                {taskOverview && (
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    {taskOverview}
+                  </p>
+                )}
+
+                <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+                  <span>Include timed subtitles</span>
+                  <input
+                    type="checkbox"
+                    checked={syncSlideSubtitles}
+                    onChange={(e) => setSyncSlideSubtitles(e.target.checked)}
+                    className="accent-cyan-400 w-3.5 h-3.5"
+                  />
+                </label>
+
+                <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleBuildFullTaskVideo()}
+                    disabled={isBuildingSlides}
+                    className="w-full py-2 px-3 rounded-md bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors"
+                  >
+                    <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                    <span>
+                      {isBuildingSlides
+                        ? "Building Task Video..."
+                        : "Build Task Walkthrough Video"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const combined = explainedTasks
+                        .map((t) => t.narration.trim())
+                        .filter(Boolean)
+                        .join(" ");
+                      onSendScriptToVoiceover(combined);
+                    }}
+                    className="w-full py-1.5 px-3 rounded-md bg-[#1a1f2b] hover:bg-[#232938] border border-white/10 text-xs font-medium text-slate-200 cursor-pointer transition-colors"
+                  >
+                    Send All Tasks to AI Voiceover
+                  </button>
+                </div>
+
+                <div className="flex flex-col gap-2.5">
+                  {explainedTasks.map((task) => {
+                    const isSpeakingThis = speakingTaskNum === task.taskNumber;
+                    const priorityTone =
+                      task.priority === "High"
+                        ? "text-rose-400"
+                        : task.priority === "Medium"
+                          ? "text-amber-300"
+                          : "text-cyan-400";
+                    return (
+                      <div
+                        key={task.taskNumber}
+                        className="bg-[#161a23] border border-white/8 rounded-md p-2.5 flex flex-col gap-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-[11px] font-mono-tabular text-slate-400">
+                            <span className={priorityTone}>
+                              Task {task.taskNumber} · {task.priority}
+                            </span>{" "}
+                            · {task.estimatedEffort}
+                          </p>
+                          <h3 className="text-xs font-semibold text-slate-100 leading-snug mt-0.5">
+                            {task.taskTitle}
+                          </h3>
+                        </div>
+
+                        <p className="text-[11px] text-slate-300 leading-relaxed">
+                          {task.explanation}
+                        </p>
+
+                        {task.steps.length > 0 && (
+                          <ol className="flex flex-col gap-0.5 pl-3.5 list-decimal text-[11px] text-slate-400">
+                            {task.steps.slice(0, 4).map((step, i) => (
+                              <li key={i}>{step}</li>
+                            ))}
+                          </ol>
+                        )}
+
+                        <textarea
+                          rows={2}
+                          value={task.narration}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setExplainedTasks((prev) =>
+                              prev.map((item) =>
+                                item.taskNumber === task.taskNumber
+                                  ? { ...item, narration: val }
+                                  : item
+                              )
+                            );
+                          }}
+                          className="w-full rounded bg-[#0f1218] border border-white/10 focus:border-cyan-400/60 p-2 text-[11px] text-slate-200 leading-relaxed focus:outline-none resize-none"
+                        />
+
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleTaskSpeech(task)}
+                            className="py-1.5 px-2 rounded bg-white/6 hover:bg-white/12 text-[11px] font-medium text-slate-200 flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            {isSpeakingThis ? (
+                              <>
+                                <Square className="w-2.5 h-2.5 text-amber-400" />
+                                <span>Stop</span>
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="w-3 h-3 text-cyan-400" />
+                                <span>Explain Aloud</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleAddSingleTask(task)}
+                            className="py-1.5 px-2 rounded bg-white/10 hover:bg-cyan-400 hover:text-slate-950 text-[11px] font-medium text-slate-100 flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>Add Task</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {fileExplainMode === "slides" && explainedSlides.length > 0 && (
+              <div className="flex flex-col gap-3 pt-2 border-t border-white/8">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-100 truncate">
+                    {deckTitle}
+                  </span>
+                  <span className="text-[11px] font-mono-tabular text-slate-400 shrink-0">
+                    {explainedSlides.length} slides
+                  </span>
+                </div>
+
+                <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+                  <span>Include timed subtitles</span>
+                  <input
+                    type="checkbox"
+                    checked={syncSlideSubtitles}
+                    onChange={(e) => setSyncSlideSubtitles(e.target.checked)}
+                    className="accent-cyan-400 w-3.5 h-3.5"
+                  />
+                </label>
+
+                <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleBuildFullSlideVideo()}
+                    disabled={isBuildingSlides}
+                    className="w-full py-2 px-3 rounded-md bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors"
+                  >
+                    <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                    <span>
+                      {isBuildingSlides
+                        ? "Building Slide Video..."
+                        : "Build Full Slide Video"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const combined = explainedSlides
+                        .map((s) => s.narration.trim())
+                        .filter(Boolean)
+                        .join(" ");
+                      onSendScriptToVoiceover(combined);
+                    }}
+                    className="w-full py-1.5 px-3 rounded-md bg-[#1a1f2b] hover:bg-[#232938] border border-white/10 text-xs font-medium text-slate-200 cursor-pointer transition-colors"
+                  >
+                    Send All Narration to AI Voiceover
+                  </button>
+                </div>
+
+                <div className="flex flex-col gap-2.5">
+                  {explainedSlides.map((slide) => {
+                    const isSpeakingThis = speakingSlideNum === slide.slideNumber;
+                    return (
+                      <div
+                        key={slide.slideNumber}
+                        className="bg-[#161a23] border border-white/8 rounded-md p-2.5 flex flex-col gap-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-mono-tabular text-cyan-400">
+                              Slide {slide.slideNumber} · {slide.durationSeconds}s
+                            </p>
+                            <h3 className="text-xs font-semibold text-slate-100 leading-snug">
+                              {slide.slideTitle}
+                            </h3>
+                          </div>
+                        </div>
+
+                        {slide.keyPoints.length > 0 && (
+                          <ul className="flex flex-col gap-0.5 pl-3 list-disc text-[11px] text-slate-400">
+                            {slide.keyPoints.slice(0, 3).map((pt, i) => (
+                              <li key={i}>{pt}</li>
+                            ))}
+                          </ul>
+                        )}
+
+                        <textarea
+                          rows={3}
+                          value={slide.narration}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setExplainedSlides((prev) =>
+                              prev.map((item) =>
+                                item.slideNumber === slide.slideNumber
+                                  ? { ...item, narration: val }
+                                  : item
+                              )
+                            );
+                          }}
+                          className="w-full rounded bg-[#0f1218] border border-white/10 focus:border-cyan-400/60 p-2 text-[11px] text-slate-200 leading-relaxed focus:outline-none resize-none"
+                        />
+
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleSlideSpeech(slide)}
+                            className="py-1.5 px-2 rounded bg-white/6 hover:bg-white/12 text-[11px] font-medium text-slate-200 flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            {isSpeakingThis ? (
+                              <>
+                                <Square className="w-2.5 h-2.5 text-amber-400" />
+                                <span>Stop</span>
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="w-3 h-3 text-cyan-400" />
+                                <span>Explain Aloud</span>
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleAddSingleSlide(slide)}
+                            className="py-1.5 px-2 rounded bg-white/10 hover:bg-cyan-400 hover:text-slate-950 text-[11px] font-medium text-slate-100 flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>Add Slide</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === "animate" && (
+          <div className="flex flex-col gap-3.5">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-slate-100">
+                AI Animation Studio
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Auto-choreograph clip entrances, kinetic camera motion, and title animations
+              </p>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="anim-prompt" className="text-xs font-medium text-slate-300">
+                Animation Style Prompt
+              </label>
+              <textarea
+                id="anim-prompt"
+                rows={2}
+                value={animPrompt}
+                onChange={(e) => setAnimPrompt(e.target.value)}
+                placeholder="Describe the motion feel (e.g., snappy product launch with zoom pops)..."
+                className="w-full rounded-md bg-[#161a23] border border-white/10 focus:border-cyan-400/60 p-2.5 text-xs text-slate-100 leading-relaxed focus:outline-none resize-none"
+              />
+              <div className="grid grid-cols-2 gap-1.5">
+                {[
+                  { label: "Product Launch", text: "Punchy product launch with zoom pops and crisp slide entrances" },
+                  { label: "Smooth Doc", text: "Calm documentary flow with Ken Burns drift and soft fades" },
+                  { label: "Slide Reveal", text: "Clean presentation reveal with smooth upward slides" },
+                  { label: "High-Energy", text: "Fast Reels pacing with bounce-in, flash cuts, and pulse beats" },
+                ].map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    onClick={() => setAnimPrompt(chip.text)}
+                    className="py-1 px-2 rounded bg-[#161a23] hover:bg-[#1e2430] border border-white/8 text-[11px] text-slate-300 text-left truncate cursor-pointer transition-colors"
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <span className="text-xs text-slate-400">Motion Energy</span>
+              <div className="grid grid-cols-3 gap-1 p-1 bg-[#0b0d11] rounded-md border border-white/8">
+                {(["subtle", "balanced", "dynamic"] as const).map((lvl) => (
+                  <button
+                    key={lvl}
+                    type="button"
+                    onClick={() => setAnimEnergy(lvl)}
+                    className={`py-1.5 text-[11px] font-medium capitalize rounded transition-colors cursor-pointer ${
+                      animEnergy === lvl
+                        ? "bg-[#1b202b] text-cyan-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {lvl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleAIChoreograph()}
+              disabled={isAnimatingAI}
+              className="w-full py-2 px-4 rounded-md bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors"
+            >
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                {isAnimatingAI ? "Choreographing Motion..." : "AI Animate Timeline"}
+              </span>
+            </button>
+
+            {animError && (
+              <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-md p-2.5">
+                {animError}
+              </p>
+            )}
+
+            {animPlan && (
+              <div className="bg-[#161a23] border border-white/8 rounded-md p-2.5 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-cyan-300 truncate">
+                    {animPlan.planName}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onPreviewFromStart}
+                    className="py-1 px-2 rounded bg-cyan-400 hover:bg-cyan-300 text-slate-950 text-[11px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Play className="w-2.5 h-2.5 fill-current" />
+                    <span>Preview</span>
+                  </button>
+                </div>
+                {animPlan.summary && (
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    {animPlan.summary}
+                  </p>
+                )}
+                <div className="flex flex-col gap-1.5 pt-1 border-t border-white/8">
+                  {animPlan.items.map((item) => (
+                    <div key={item.clipId} className="text-[11px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-200 font-medium truncate">
+                          {item.clipName}
+                        </span>
+                        <span className="font-mono-tabular text-cyan-400 shrink-0">
+                          {item.preset}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-slate-400">{item.reason}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-white/8 flex flex-col gap-3">
+              <span className="text-xs font-semibold text-slate-200">
+                Manual Clip Animation
+              </span>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="manual-anim-preset" className="text-xs text-slate-400">
+                  Effect Preset
+                </label>
+                <select
+                  id="manual-anim-preset"
+                  value={manualPreset}
+                  onChange={(e) => setManualPreset(e.target.value as ClipAnimationPreset)}
+                  className="bg-[#161a23] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+                >
+                  {ANIMATION_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label} · {p.description}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div className="flex flex-col gap-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-400">Intensity</span>
+                    <span className="font-mono-tabular text-slate-200">{manualIntensity}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={15}
+                    max={100}
+                    value={manualIntensity}
+                    onChange={(e) => setManualIntensity(Number(e.target.value))}
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-400">Speed</span>
+                    <span className="font-mono-tabular text-slate-200">
+                      {manualSpeed.toFixed(1)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2}
+                    step={0.1}
+                    value={manualSpeed}
+                    onChange={(e) => setManualSpeed(Number(e.target.value))}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="manual-anim-easing" className="text-xs text-slate-400">
+                  Easing Curve
+                </label>
+                <select
+                  id="manual-anim-easing"
+                  value={manualEasing}
+                  onChange={(e) =>
+                    setManualEasing(e.target.value as ClipAnimation["easing"])
+                  }
+                  className="bg-[#161a23] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+                >
+                  <option value="smooth">Smooth Ease Out</option>
+                  <option value="snappy">Snappy Quart</option>
+                  <option value="bounce">Elastic Bounce</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={
+                    !selectedClip ||
+                    (selectedClip.track !== "video" && selectedClip.track !== "overlay")
+                  }
+                  onClick={() => {
+                    if (!selectedClip) return;
+                    onApplyClipAnimation(selectedClip.id, {
+                      preset: manualPreset,
+                      intensity: manualIntensity,
+                      speed: manualSpeed,
+                      easing: manualEasing,
+                    });
+                  }}
+                  className="py-1.5 px-2 rounded bg-white/8 hover:bg-white/14 text-[11px] font-medium text-slate-200 disabled:opacity-40 cursor-pointer transition-colors"
+                >
+                  Selected Clip
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onApplyAnimationToAllVisualClips({
+                      preset: manualPreset,
+                      intensity: manualIntensity,
+                      speed: manualSpeed,
+                      easing: manualEasing,
+                    })
+                  }
+                  className="py-1.5 px-2 rounded bg-white/12 hover:bg-cyan-400 hover:text-slate-950 text-[11px] font-semibold text-slate-100 cursor-pointer transition-colors"
+                >
+                  Apply to All
+                </button>
+              </div>
+
+              <div className="flex flex-col gap-1 pt-2 border-t border-white/8">
+                <label htmlFor="animate-text-anim" className="text-xs text-slate-400">
+                  Title Text Animation
+                </label>
+                <select
+                  id="animate-text-anim"
+                  value={textOverlayAnimation}
+                  onChange={(e) =>
+                    onChangeTextAnimation(e.target.value as TextAnimationPreset)
+                  }
+                  className="bg-[#161a23] border border-white/10 rounded-md px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none"
+                >
+                  {TEXT_ANIMATIONS.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           </div>

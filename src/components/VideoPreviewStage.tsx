@@ -16,6 +16,10 @@ import type {
   VideoAdjustments,
 } from "../types/editor";
 import { formatTimecode } from "../utils/formatters";
+import {
+  computeClipAnimationFrame,
+  computeTextAnimationState,
+} from "../utils/animationMath";
 
 interface VideoPreviewStageProps {
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
@@ -199,38 +203,57 @@ export function VideoPreviewStage({
         ctx.fillRect(0, 0, width, height);
       }
 
-      const activeVideo = clips.find(
-        (c) => c.track === "video" && playhead >= c.startTime && playhead < c.startTime + c.duration
+      const videoClips = clips
+        .filter((c) => c.track === "video")
+        .sort((a, b) => a.startTime - b.startTime);
+      const activeIdx = videoClips.findIndex(
+        (c) => playhead >= c.startTime && playhead < c.startTime + c.duration
       );
+      const activeVideo = activeIdx >= 0 ? videoClips[activeIdx] : undefined;
 
-      let mediaSource: HTMLImageElement | HTMLVideoElement | null = null;
-      let srcW = 16;
-      let srcH = 9;
-
-      if (activeVideo?.url) {
-        if (activeVideo.clipKind === "image") {
-          let img = imageCacheRef.current.get(activeVideo.url);
+      const resolveMediaSource = (
+        clip: TimelineClip | undefined,
+        seekNearEnd = false
+      ): { source: HTMLImageElement | HTMLVideoElement | null; srcW: number; srcH: number } => {
+        if (!clip?.url) return { source: null, srcW: 16, srcH: 9 };
+        if (clip.clipKind === "image") {
+          let img = imageCacheRef.current.get(clip.url);
           if (!img) {
             img = new Image();
             img.crossOrigin = "anonymous";
-            img.src = activeVideo.url;
+            img.src = clip.url;
             img.onload = () => drawFrame();
-            imageCacheRef.current.set(activeVideo.url, img);
+            imageCacheRef.current.set(clip.url, img);
           }
           if (img.complete && img.naturalWidth > 0) {
-            mediaSource = img;
-            srcW = img.naturalWidth;
-            srcH = img.naturalHeight;
+            return { source: img, srcW: img.naturalWidth, srcH: img.naturalHeight };
           }
-        } else if (activeVideo.clipKind === "video") {
-          const vid = videoCacheRef.current.get(activeVideo.url);
-          if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
-            mediaSource = vid;
-            srcW = vid.videoWidth;
-            srcH = vid.videoHeight;
+        } else if (clip.clipKind === "video") {
+          let vid = videoCacheRef.current.get(clip.url);
+          if (!vid) {
+            vid = document.createElement("video");
+            vid.src = clip.url;
+            vid.crossOrigin = "anonymous";
+            vid.playsInline = true;
+            vid.preload = "auto";
+            vid.onloadeddata = () => {
+              if (seekNearEnd && vid) {
+                try {
+                  vid.currentTime = Math.max(0, clip.trimStart + clip.duration * clip.speed - 0.05);
+                } catch {
+                  // ignore seek error
+                }
+              }
+              drawFrame();
+            };
+            videoCacheRef.current.set(clip.url, vid);
+          }
+          if (vid.readyState >= 2 && vid.videoWidth > 0) {
+            return { source: vid, srcW: vid.videoWidth, srcH: vid.videoHeight };
           }
         }
-      }
+        return { source: null, srcW: 16, srcH: 9 };
+      };
 
       const buildClipFilter = (clip?: TimelineClip | null) => {
         const cAdj = clip?.clipAdjustments;
@@ -246,13 +269,18 @@ export function VideoPreviewStage({
         };
       };
 
-      const { filter: filterStr, alpha: videoAlpha } = buildClipFilter(activeVideo);
-
-      if (mediaSource && activeVideo) {
-        const clipProgress =
-          (playhead - activeVideo.startTime) / Math.max(0.1, activeVideo.duration);
-        const tf = activeVideo.transform;
-        const motionMode = tf?.motion ?? (activeVideo.clipKind === "image" ? "zoom-in" : "none");
+      const renderVideoClipLayer = (
+        clip: TimelineClip,
+        source: HTMLImageElement | HTMLVideoElement,
+        srcW: number,
+        srcH: number,
+        elapsedSec: number,
+        transLayer?: { offsetX: number; scale: number; alphaScale: number }
+      ) => {
+        const { filter: filterStr, alpha: videoAlpha } = buildClipFilter(clip);
+        const clipProgress = elapsedSec / Math.max(0.1, clip.duration);
+        const tf = clip.transform;
+        const motionMode = tf?.motion ?? (clip.clipKind === "image" ? "zoom-in" : "none");
         const motionScale =
           motionMode === "zoom-in"
             ? 1 + clipProgress * 0.08
@@ -260,6 +288,14 @@ export function VideoPreviewStage({
               ? 1.08 - clipProgress * 0.08
               : 1;
         const motionPanX = motionMode === "pan-left" ? -clipProgress * width * 0.04 : 0;
+
+        const animFrame = computeClipAnimationFrame(
+          clip.animation,
+          elapsedSec,
+          clip.duration,
+          width,
+          height
+        );
 
         const drawScaled = (mode: "cover" | "contain", extraFilter = "") => {
           const ratioSrc = srcW / srcH;
@@ -284,18 +320,27 @@ export function VideoPreviewStage({
             }
           }
           const userScale = tf?.scale ?? 1;
-          drawW *= motionScale * userScale;
-          drawH *= motionScale * userScale;
-          const offsetX = ((tf?.x ?? 0) / 100) * width + motionPanX;
-          const offsetY = ((tf?.y ?? 0) / 100) * height;
-          const rotRad = ((tf?.rotation ?? 0) * Math.PI) / 180;
+          const transScale = transLayer?.scale ?? 1;
+          drawW *= motionScale * userScale * animFrame.scale * transScale;
+          drawH *= motionScale * userScale * animFrame.scale * transScale;
+          const offsetX =
+            ((tf?.x ?? 0) / 100) * width +
+            motionPanX +
+            animFrame.offsetX +
+            (transLayer?.offsetX ?? 0);
+          const offsetY = ((tf?.y ?? 0) / 100) * height + animFrame.offsetY;
+          const rotRad = (((tf?.rotation ?? 0) + animFrame.rotationDeg) * Math.PI) / 180;
+          const flashFilter =
+            animFrame.brightnessBoost > 0
+              ? `brightness(${100 + Math.round(animFrame.brightnessBoost)}%)`
+              : "";
 
           ctx.save();
           ctx.translate(width / 2 + offsetX, height / 2 + offsetY);
           if (rotRad !== 0) ctx.rotate(rotRad);
-          ctx.globalAlpha = videoAlpha;
-          ctx.filter = extraFilter ? `${filterStr} ${extraFilter}` : filterStr;
-          ctx.drawImage(mediaSource!, -drawW / 2, -drawH / 2, drawW, drawH);
+          ctx.globalAlpha = videoAlpha * animFrame.alpha * (transLayer?.alphaScale ?? 1);
+          ctx.filter = [filterStr, extraFilter, flashFilter].filter(Boolean).join(" ");
+          ctx.drawImage(source, -drawW / 2, -drawH / 2, drawW, drawH);
           ctx.restore();
         };
 
@@ -319,6 +364,80 @@ export function VideoPreviewStage({
           ctx.restore();
         } else {
           drawScaled(reframeMode === "cover" ? "cover" : "contain");
+        }
+      };
+
+      const activeResolved = resolveMediaSource(activeVideo, false);
+
+      if (activeResolved.source && activeVideo) {
+        const elapsedSec = Math.max(0, playhead - activeVideo.startTime);
+        const prevClip = activeIdx > 0 ? videoClips[activeIdx - 1] : undefined;
+        const trans = activeVideo.transitionIn;
+        const isAdjacent =
+          prevClip && activeVideo.startTime - (prevClip.startTime + prevClip.duration) <= 0.25;
+        const transDur =
+          trans && trans.type !== "none" && prevClip && isAdjacent
+            ? Math.min(trans.duration, activeVideo.duration * 0.65, prevClip.duration * 0.65)
+            : 0;
+
+        if (trans && trans.type !== "none" && prevClip && transDur > 0 && elapsedSec < transDur) {
+          const prevResolved = resolveMediaSource(prevClip, true);
+          const rawP = Math.max(0, Math.min(1, elapsedSec / Math.max(0.05, transDur)));
+          const eased =
+            rawP < 0.5 ? 4 * rawP * rawP * rawP : 1 - Math.pow(-2 * rawP + 2, 3) / 2;
+
+          let outLayer = { offsetX: 0, scale: 1, alphaScale: 1 - eased };
+          let inLayer = { offsetX: 0, scale: 1, alphaScale: eased };
+
+          switch (trans.type) {
+            case "crossfade":
+              outLayer = { offsetX: 0, scale: 1, alphaScale: 1 - eased };
+              inLayer = { offsetX: 0, scale: 1, alphaScale: eased };
+              break;
+            case "slide-left":
+              outLayer = { offsetX: -eased * width, scale: 1, alphaScale: 1 };
+              inLayer = { offsetX: (1 - eased) * width, scale: 1, alphaScale: 1 };
+              break;
+            case "slide-right":
+              outLayer = { offsetX: eased * width, scale: 1, alphaScale: 1 };
+              inLayer = { offsetX: -(1 - eased) * width, scale: 1, alphaScale: 1 };
+              break;
+            case "zoom-in":
+              outLayer = { offsetX: 0, scale: 1 + eased * 0.36, alphaScale: 1 - eased };
+              inLayer = { offsetX: 0, scale: 0.78 + eased * 0.22, alphaScale: eased };
+              break;
+            case "zoom-out":
+              outLayer = { offsetX: 0, scale: 1 - eased * 0.24, alphaScale: 1 - eased };
+              inLayer = { offsetX: 0, scale: 1.32 - eased * 0.32, alphaScale: eased };
+              break;
+          }
+
+          if (prevResolved.source) {
+            renderVideoClipLayer(
+              prevClip,
+              prevResolved.source,
+              prevResolved.srcW,
+              prevResolved.srcH,
+              prevClip.duration,
+              outLayer
+            );
+          }
+          renderVideoClipLayer(
+            activeVideo,
+            activeResolved.source,
+            activeResolved.srcW,
+            activeResolved.srcH,
+            elapsedSec,
+            inLayer
+          );
+        } else {
+          renderVideoClipLayer(
+            activeVideo,
+            activeResolved.source,
+            activeResolved.srcW,
+            activeResolved.srcH,
+            elapsedSec
+          );
         }
       } else {
         // Empty frame state
@@ -362,24 +481,31 @@ export function VideoPreviewStage({
           borderRadius: 12,
           motion: "none",
         };
-        const ovProgress =
-          (playhead - ovClip.startTime) / Math.max(0.1, ovClip.duration);
+        const ovElapsed = Math.max(0, playhead - ovClip.startTime);
+        const ovProgress = ovElapsed / Math.max(0.1, ovClip.duration);
         const ovMotionScale =
           tf.motion === "zoom-in"
             ? 1 + ovProgress * 0.08
             : tf.motion === "zoom-out"
               ? 1.08 - ovProgress * 0.08
               : 1;
+        const ovAnim = computeClipAnimationFrame(
+          ovClip.animation,
+          ovElapsed,
+          ovClip.duration,
+          width,
+          height
+        );
 
         const aspect = ovImg.naturalWidth / ovImg.naturalHeight;
-        const baseW = width * tf.scale * ovMotionScale;
+        const baseW = width * tf.scale * ovMotionScale * ovAnim.scale;
         const baseH = baseW / aspect;
-        const cx = width / 2 + (tf.x / 100) * width;
-        const cy = height / 2 + (tf.y / 100) * height;
+        const cx = width / 2 + (tf.x / 100) * width + ovAnim.offsetX;
+        const cy = height / 2 + (tf.y / 100) * height + ovAnim.offsetY;
 
         const ovAdj = ovClip.clipAdjustments;
         const ovFilter = [
-          `brightness(${ovAdj?.brightness ?? 100}%)`,
+          `brightness(${(ovAdj?.brightness ?? 100) + Math.round(ovAnim.brightnessBoost)}%)`,
           `contrast(${ovAdj?.contrast ?? 100}%)`,
           `saturate(${ovAdj?.saturation ?? 100}%)`,
           `blur(${ovAdj?.blur ?? 0}px)`,
@@ -388,8 +514,9 @@ export function VideoPreviewStage({
 
         ctx.save();
         ctx.translate(cx, cy);
-        if (tf.rotation) ctx.rotate((tf.rotation * Math.PI) / 180);
-        ctx.globalAlpha = (ovAdj?.opacity ?? 100) / 100;
+        const totalRot = tf.rotation + ovAnim.rotationDeg;
+        if (totalRot) ctx.rotate((totalRot * Math.PI) / 180);
+        ctx.globalAlpha = ((ovAdj?.opacity ?? 100) / 100) * ovAnim.alpha;
         ctx.filter = ovFilter;
 
         if (tf.borderRadius > 0) {
@@ -403,11 +530,20 @@ export function VideoPreviewStage({
 
       // Custom Text Overlay
       if (textOverlay.enabled && textOverlay.text.trim()) {
+        const textAnim = computeTextAnimationState(
+          textOverlay.animation,
+          textOverlay.text,
+          playhead,
+          width,
+          height
+        );
+
         ctx.save();
         const scaledFont = Math.round((textOverlay.fontSize / 540) * height);
         ctx.font = `700 ${scaledFont}px "Plus Jakarta Sans", sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
+        ctx.globalAlpha = textAnim.alpha;
 
         const yPos =
           textOverlay.position === "top"
@@ -416,15 +552,18 @@ export function VideoPreviewStage({
               ? height * 0.5
               : height * 0.78;
 
-        if (textOverlay.backdrop) {
-          const metrics = ctx.measureText(textOverlay.text);
+        ctx.translate(width / 2 + textAnim.offsetX, yPos + textAnim.offsetY);
+        if (textAnim.scale !== 1) ctx.scale(textAnim.scale, textAnim.scale);
+
+        if (textOverlay.backdrop && textAnim.visibleText) {
+          const metrics = ctx.measureText(textAnim.visibleText);
           const padX = 18;
           const padY = 10;
           ctx.fillStyle = "rgba(9, 12, 18, 0.72)";
           ctx.beginPath();
           ctx.roundRect(
-            width / 2 - metrics.width / 2 - padX,
-            yPos - scaledFont / 2 - padY,
+            -metrics.width / 2 - padX,
+            -scaledFont / 2 - padY,
             metrics.width + padX * 2,
             scaledFont + padY * 2,
             8
@@ -435,7 +574,7 @@ export function VideoPreviewStage({
         ctx.shadowColor = "rgba(0,0,0,0.75)";
         ctx.shadowBlur = 10;
         ctx.fillStyle = textOverlay.color;
-        ctx.fillText(textOverlay.text, width / 2, yPos, width - 48);
+        ctx.fillText(textAnim.visibleText, 0, 0, width - 48);
         ctx.restore();
       }
 
@@ -477,13 +616,13 @@ export function VideoPreviewStage({
   }, [canvasRef, clips, playhead, aspectRatio, reframeMode, adjustments, bgEffect, textOverlay]);
 
   return (
-    <section className="flex-1 min-w-0 bg-[#0b0d11] flex flex-col items-center justify-between p-4 overflow-hidden">
+    <section className="flex-1 min-w-0 bg-transparent flex flex-col items-center justify-between p-4 overflow-hidden">
       {/* Aspect Ratio & Stage Header */}
       <div className="w-full flex items-center justify-between gap-4 shrink-0">
-        <div className="text-xs text-slate-400 font-mono-tabular">
+        <div className="text-xs text-slate-200 font-mono-tabular">
           Canvas · {aspectRatio}
         </div>
-        <div className="flex items-center gap-1 p-0.5 bg-[#141821] border border-white/8 rounded-md">
+        <div className="flex items-center gap-1 p-0.5 bg-[#0d1118]/80 backdrop-blur-md border border-white/10 rounded-md">
           {(["16:9", "9:16", "1:1"] as const).map((ratio) => (
             <button
               key={ratio}
@@ -520,7 +659,7 @@ export function VideoPreviewStage({
       </div>
 
       {/* Transport Controls */}
-      <div className="w-full max-w-[760px] shrink-0 bg-[#12161f] border border-white/8 rounded-lg px-4 py-2 flex items-center justify-between gap-4">
+      <div className="w-full max-w-[760px] shrink-0 bg-[#0d1118]/80 backdrop-blur-md border border-white/10 rounded-lg px-4 py-2 flex items-center justify-between gap-4">
         <div className="flex items-center gap-2 font-mono-tabular text-xs">
           <span className="text-slate-100 font-medium">{formatTimecode(playhead)}</span>
           <span className="text-slate-500">/</span>

@@ -18,12 +18,14 @@ import {
 import type {
   AspectRatio,
   BackgroundEffect,
+  ClipAnimation,
   EditorSnapshot,
   MediaItem,
   MusicPresetId,
   NoiseReductionSettings,
   ReframeMode,
   SidebarTab,
+  SlideExplanation,
   TextOverlay,
   TimelineClip,
   VideoAdjustments,
@@ -98,6 +100,7 @@ const INITIAL_CLIPS: TimelineClip[] = [
     muted: false,
     url: "/src/assets/images/sample_creator_studio_1797510300240.jpg",
     clipKind: "image",
+    transitionIn: { type: "crossfade", duration: 0.8 },
   },
   {
     id: "clip_v3",
@@ -112,6 +115,7 @@ const INITIAL_CLIPS: TimelineClip[] = [
     muted: false,
     url: "/src/assets/images/sample_alpine_dawn_1797510300057.jpg",
     clipKind: "image",
+    transitionIn: { type: "zoom-in", duration: 0.8 },
   },
   {
     id: "clip_s1",
@@ -145,7 +149,7 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [projectTitle, setProjectTitle] = useState("Untitled Sequence");
-  const [activeTab, setActiveTab] = useState<SidebarTab>("voiceover");
+  const [activeTab, setActiveTab] = useState<SidebarTab>("animate");
   const [mediaLibrary, setMediaLibrary] = useState<MediaItem[]>(INITIAL_MEDIA);
 
   // Undoable editor state
@@ -159,6 +163,7 @@ export default function App() {
     color: "#ffffff",
     position: "top",
     backdrop: true,
+    animation: "fade-up",
   });
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>("16:9");
   const [reframeMode, setReframeMode] = useState<ReframeMode>("cover");
@@ -726,8 +731,20 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0b0d11] text-slate-100 overflow-hidden">
-      <TopNavbar
+    <div className="relative h-screen w-screen flex flex-col bg-[#05070a] text-slate-100 overflow-hidden">
+      <img
+        src="/assets/aistudio/ai_bb5c067d.jpeg"
+        alt=""
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 w-full h-full object-cover object-center opacity-55"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#06090d]/60 via-[#06090d]/35 to-[#06090d]/75"
+      />
+
+      <div className="relative z-10 flex-1 min-h-0 flex flex-col overflow-hidden">
+        <TopNavbar
         projectTitle={projectTitle}
         onProjectTitleChange={setProjectTitle}
         aspectRatio={aspectRatio}
@@ -879,6 +896,233 @@ export default function App() {
             setClips((prev) => [...prev, photoClip]);
             setSelectedClipId(photoClip.id);
           }}
+          onBuildSlidesOnTimeline={(deckTitle, slides, syncSubtitles, itemLabel = "Slide") => {
+            if (slides.length === 0) return;
+            pushHistory();
+            const newMedia: MediaItem[] = [];
+            const nextClips: TimelineClip[] = [];
+            let cursor = 0;
+
+            slides.forEach((slide) => {
+              const dur = Math.max(3, Number(slide.durationSeconds) || 6);
+              const mediaId = uid("slide_media");
+              const slideName = `${itemLabel} ${slide.slideNumber}: ${slide.slideTitle}`;
+              newMedia.push({
+                id: mediaId,
+                name: slideName,
+                type: "image",
+                url: slide.resolvedUrl,
+                duration: dur,
+              });
+
+              nextClips.push({
+                id: uid("slide_v"),
+                track: "video",
+                mediaId,
+                name: slideName,
+                startTime: Number(cursor.toFixed(2)),
+                duration: dur,
+                trimStart: 0,
+                speed: 1,
+                volume: 1,
+                muted: false,
+                url: slide.resolvedUrl,
+                clipKind: "image",
+                transform: {
+                  x: 0,
+                  y: 0,
+                  scale: 1,
+                  rotation: 0,
+                  borderRadius: 0,
+                  motion: "zoom-in",
+                },
+              });
+
+              if (slide.narration.trim()) {
+                nextClips.push({
+                  id: uid("slide_vo"),
+                  track: "audio",
+                  name: `${itemLabel} ${slide.slideNumber} Explanation`,
+                  startTime: Number(cursor.toFixed(2)),
+                  duration: dur,
+                  trimStart: 0,
+                  speed: 1,
+                  volume: 1,
+                  muted: false,
+                  clipKind: "voiceover",
+                  voiceover: {
+                    text: slide.narration,
+                    voiceURI: "",
+                    voiceName: "System Default",
+                    lang: "en-US",
+                    pitch: 1,
+                    rate: 1,
+                  },
+                });
+
+                if (syncSubtitles) {
+                  nextClips.push({
+                    id: uid("slide_sub"),
+                    track: "subtitle",
+                    name: slide.narration,
+                    subtitleText: slide.narration,
+                    startTime: Number(cursor.toFixed(2)),
+                    duration: dur,
+                    trimStart: 0,
+                    speed: 1,
+                    volume: 1,
+                    muted: false,
+                    clipKind: "subtitle",
+                  });
+                }
+              }
+
+              cursor += dur;
+            });
+
+            const combinedNarration = slides
+              .map((s) => s.narration.trim())
+              .filter(Boolean)
+              .join(" ");
+
+            setMediaLibrary((prev) => [...newMedia.reverse(), ...prev]);
+            setClips(nextClips);
+            setSelectedClipId(nextClips[0]?.id ?? null);
+            setPlayhead(0);
+            setIsPlaying(false);
+            if (deckTitle.trim() && projectTitle === "Untitled Sequence") {
+              setProjectTitle(deckTitle.trim());
+            }
+            if (combinedNarration) {
+              setScriptText(combinedNarration);
+              setVoiceoverText(combinedNarration);
+            }
+          }}
+          onAddSingleSlideToTimeline={(slide, itemLabel = "Slide") => {
+            pushHistory();
+            const dur = Math.max(3, Number(slide.durationSeconds) || 6);
+            const mediaId = uid("slide_media");
+            const slideName = `${itemLabel} ${slide.slideNumber}: ${slide.slideTitle}`;
+            const startTime = Number(
+              clips
+                .filter((c) => c.track === "video")
+                .reduce((max, c) => Math.max(max, c.startTime + c.duration), 0)
+                .toFixed(2)
+            );
+
+            setMediaLibrary((prev) => [
+              {
+                id: mediaId,
+                name: slideName,
+                type: "image",
+                url: slide.resolvedUrl,
+                duration: dur,
+              },
+              ...prev,
+            ]);
+
+            const slideVideoClip: TimelineClip = {
+              id: uid("slide_v"),
+              track: "video",
+              mediaId,
+              name: slideName,
+              startTime,
+              duration: dur,
+              trimStart: 0,
+              speed: 1,
+              volume: 1,
+              muted: false,
+              url: slide.resolvedUrl,
+              clipKind: "image",
+              transform: {
+                x: 0,
+                y: 0,
+                scale: 1,
+                rotation: 0,
+                borderRadius: 0,
+                motion: "zoom-in",
+              },
+            };
+
+            const added: TimelineClip[] = [slideVideoClip];
+
+            if (slide.narration.trim()) {
+              added.push({
+                id: uid("slide_vo"),
+                track: "audio",
+                name: `${itemLabel} ${slide.slideNumber} Explanation`,
+                startTime,
+                duration: dur,
+                trimStart: 0,
+                speed: 1,
+                volume: 1,
+                muted: false,
+                clipKind: "voiceover",
+                voiceover: {
+                  text: slide.narration,
+                  voiceURI: "",
+                  voiceName: "System Default",
+                  lang: "en-US",
+                  pitch: 1,
+                  rate: 1,
+                },
+              });
+              added.push({
+                id: uid("slide_sub"),
+                track: "subtitle",
+                name: slide.narration,
+                subtitleText: slide.narration,
+                startTime,
+                duration: dur,
+                trimStart: 0,
+                speed: 1,
+                volume: 1,
+                muted: false,
+                clipKind: "subtitle",
+              });
+            }
+
+            setClips((prev) => [...prev, ...added]);
+            setSelectedClipId(slideVideoClip.id);
+          }}
+          selectedClip={selectedClip}
+          textOverlayText={textOverlay.text}
+          textOverlayAnimation={textOverlay.animation ?? "none"}
+          onApplyClipAnimation={(clipId, animation) => {
+            pushHistory();
+            setClips((prev) =>
+              prev.map((c) => (c.id === clipId ? { ...c, animation } : c))
+            );
+          }}
+          onApplyAnimationToAllVisualClips={(animation) => {
+            pushHistory();
+            setClips((prev) =>
+              prev.map((c) =>
+                c.track === "video" || c.track === "overlay" ? { ...c, animation } : c
+              )
+            );
+          }}
+          onApplyAIChoreography={(clipAnimations, textAnimation) => {
+            pushHistory();
+            const map = new Map<string, ClipAnimation>(
+              clipAnimations.map((a) => [a.clipId, a.animation])
+            );
+            setClips((prev) =>
+              prev.map((c) => {
+                const anim = map.get(c.id);
+                return anim ? { ...c, animation: anim } : c;
+              })
+            );
+            setTextOverlay((prev) => ({ ...prev, animation: textAnimation }));
+          }}
+          onChangeTextAnimation={(anim) => {
+            pushHistory();
+            setTextOverlay((prev) => ({ ...prev, animation: anim }));
+          }}
+          onPreviewFromStart={() => {
+            setPlayhead(0);
+            setIsPlaying(true);
+          }}
           onAddMusicPresetToTimeline={handleAddMusicPresetToTimeline}
           onAddSfxToTimeline={handleAddSfxToTimeline}
         />
@@ -945,6 +1189,10 @@ export default function App() {
               color: hook.color,
             });
           }}
+          onPreviewTransition={(clipStartTime) => {
+            setPlayhead(Math.max(0, clipStartTime - 0.6));
+            setIsPlaying(true);
+          }}
         />
       </main>
 
@@ -958,6 +1206,16 @@ export default function App() {
         onSelectClip={setSelectedClipId}
         onSeek={(t) => setPlayhead(Math.max(0, Math.min(totalDuration, t)))}
         onMoveClip={handleMoveClip}
+        onUpdateClipTransition={(clipId, transitionIn) => {
+          pushHistory();
+          setClips((prev) =>
+            prev.map((c) => (c.id === clipId ? { ...c, transitionIn } : c))
+          );
+        }}
+        onPreviewTransition={(clipStartTime) => {
+          setPlayhead(Math.max(0, clipStartTime - 0.6));
+          setIsPlaying(true);
+        }}
         onSplitAtPlayhead={handleSplitAtPlayhead}
         onDuplicateSelected={handleDuplicateSelected}
         onDeleteSelected={handleDeleteSelected}
@@ -987,6 +1245,7 @@ export default function App() {
         onSaveCurrentProject={handleSaveCloudProject}
         onLoadProject={handleLoadCloudProject}
       />
+      </div>
     </div>
   );
 }
