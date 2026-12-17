@@ -70,9 +70,15 @@ export async function renderSlideCardDataUrl(
   ctx.fillRect(96, y + 10, 1088, 1);
   y += 64;
 
-  // Bullet key points
+  // Bullet key points or concise explanation
+  const points =
+    slide.keyPoints.length > 0
+      ? slide.keyPoints.slice(0, 4)
+      : slide.explanation
+        ? [slide.explanation]
+        : [];
   ctx.font = '400 28px "DM Sans", sans-serif';
-  for (const pt of slide.keyPoints.slice(0, 4)) {
+  for (const pt of points) {
     ctx.fillStyle = "#22d3ee";
     ctx.fillRect(96, y - 13, 8, 8);
     ctx.fillStyle = "#cbd5e1";

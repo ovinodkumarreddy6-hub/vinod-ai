@@ -28,6 +28,7 @@ import type {
   SlideExplanation,
   TextOverlay,
   TimelineClip,
+  TransitionType,
   VideoAdjustments,
 } from "./types/editor";
 import { MUSIC_PRESETS, audioEngine, speakText, stopSpeech } from "./utils/audioEngine";
@@ -896,15 +897,42 @@ export default function App() {
             setClips((prev) => [...prev, photoClip]);
             setSelectedClipId(photoClip.id);
           }}
-          onBuildSlidesOnTimeline={(deckTitle, slides, syncSubtitles, itemLabel = "Slide") => {
+          onBuildSlidesOnTimeline={(
+            deckTitle,
+            slides,
+            syncSubtitles,
+            itemLabel = "Slide",
+            options
+          ) => {
             if (slides.length === 0) return;
             pushHistory();
             const newMedia: MediaItem[] = [];
             const nextClips: TimelineClip[] = [];
             let cursor = 0;
 
-            slides.forEach((slide) => {
-              const dur = Math.max(3, Number(slide.durationSeconds) || 6);
+            const pacingMode = options?.pacingMode ?? "short";
+            const transitionStyle = options?.transitionStyle ?? "auto";
+            const autoTransitions: TransitionType[] = [
+              "crossfade",
+              "slide-left",
+              "zoom-in",
+              "crossfade",
+              "slide-right",
+            ];
+
+            slides.forEach((slide, idx) => {
+              const words = slide.narration.trim().split(/\s+/).filter(Boolean);
+              const rawDur = Number(slide.durationSeconds) || (pacingMode === "short" ? 4.5 : 7);
+              const dur =
+                pacingMode === "short"
+                  ? Math.max(3.2, Math.min(7, Number(rawDur.toFixed(1))))
+                  : Math.max(4, Number(rawDur.toFixed(1)));
+              // Fit spoken voiceover cleanly within slide duration so slides auto-change on cue
+              const neededRate = words.length > 0 ? (words.length / 2.65) / Math.max(2.5, dur - 0.4) : 1;
+              const speechRate = Number(
+                Math.max(pacingMode === "short" ? 1.08 : 0.95, Math.min(1.38, neededRate)).toFixed(2)
+              );
+
               const mediaId = uid("slide_media");
               const slideName = `${itemLabel} ${slide.slideNumber}: ${slide.slideTitle}`;
               newMedia.push({
@@ -914,6 +942,13 @@ export default function App() {
                 url: slide.resolvedUrl,
                 duration: dur,
               });
+
+              const resolvedTransitionType: TransitionType =
+                idx === 0 || transitionStyle === "none"
+                  ? "none"
+                  : transitionStyle === "auto"
+                    ? autoTransitions[(idx - 1) % autoTransitions.length]
+                    : transitionStyle;
 
               nextClips.push({
                 id: uid("slide_v"),
@@ -934,8 +969,21 @@ export default function App() {
                   scale: 1,
                   rotation: 0,
                   borderRadius: 0,
-                  motion: "zoom-in",
+                  motion: idx % 2 === 0 ? "zoom-in" : "pan-left",
                 },
+                animation: {
+                  preset: idx === 0 ? "fade-in" : idx % 3 === 1 ? "ken-burns" : "zoom-pop",
+                  intensity: 45,
+                  speed: 1.1,
+                  easing: "smooth",
+                },
+                transitionIn:
+                  resolvedTransitionType === "none"
+                    ? undefined
+                    : {
+                        type: resolvedTransitionType,
+                        duration: Number(Math.min(0.75, dur * 0.35).toFixed(2)),
+                      },
               });
 
               if (slide.narration.trim()) {
@@ -956,23 +1004,31 @@ export default function App() {
                     voiceName: "System Default",
                     lang: "en-US",
                     pitch: 1,
-                    rate: 1,
+                    rate: speechRate,
                   },
                 });
 
-                if (syncSubtitles) {
-                  nextClips.push({
-                    id: uid("slide_sub"),
-                    track: "subtitle",
-                    name: slide.narration,
-                    subtitleText: slide.narration,
-                    startTime: Number(cursor.toFixed(2)),
-                    duration: dur,
-                    trimStart: 0,
-                    speed: 1,
-                    volume: 1,
-                    muted: false,
-                    clipKind: "subtitle",
+                if (syncSubtitles && words.length > 0) {
+                  const wordsPerChunk = 6;
+                  const chunks: string[] = [];
+                  for (let w = 0; w < words.length; w += wordsPerChunk) {
+                    chunks.push(words.slice(w, w + wordsPerChunk).join(" "));
+                  }
+                  const chunkDur = Number((dur / chunks.length).toFixed(2));
+                  chunks.forEach((chunkText, cIdx) => {
+                    nextClips.push({
+                      id: uid("slide_sub"),
+                      track: "subtitle",
+                      name: chunkText,
+                      subtitleText: chunkText,
+                      startTime: Number((cursor + cIdx * chunkDur).toFixed(2)),
+                      duration: Number(Math.max(0.8, chunkDur - 0.05).toFixed(2)),
+                      trimStart: 0,
+                      speed: 1,
+                      volume: 1,
+                      muted: false,
+                      clipKind: "subtitle",
+                    });
                   });
                 }
               }
@@ -989,7 +1045,7 @@ export default function App() {
             setClips(nextClips);
             setSelectedClipId(nextClips[0]?.id ?? null);
             setPlayhead(0);
-            setIsPlaying(false);
+            setIsPlaying(Boolean(options?.autoPlay ?? true));
             if (deckTitle.trim() && projectTitle === "Untitled Sequence") {
               setProjectTitle(deckTitle.trim());
             }

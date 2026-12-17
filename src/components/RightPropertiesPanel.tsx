@@ -10,6 +10,7 @@ import type {
 } from "../types/editor";
 import { ANIMATION_PRESETS, TEXT_ANIMATIONS } from "../utils/animationMath";
 import { formatTimecode } from "../utils/formatters";
+import { postJson } from "../utils/safeFetch";
 
 interface RightPropertiesPanelProps {
   adjustments: VideoAdjustments;
@@ -67,18 +68,22 @@ export function RightPropertiesPanel({
     setIsEnhancing(true);
     setEnhanceError("");
     try {
-      const res = await fetch("/api/ai/enhance", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{
+        brightness?: number;
+        contrast?: number;
+        saturation?: number;
+        grayscale?: number;
+        hookTitle?: string;
+        hookColor?: string;
+        lookName?: string;
+      }>(
+        "/api/ai/enhance",
+        {
           prompt: scriptContext || projectTitle,
           currentTitle: projectTitle,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Could not generate AI color look.");
-      }
+        },
+        "Could not generate AI color look."
+      );
       onApplyAIEnhance(
         {
           brightness: data.brightness ?? 104,

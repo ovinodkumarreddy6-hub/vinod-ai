@@ -1,8 +1,9 @@
 import "dotenv/config";
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import JSZip from "jszip";
 import { GoogleGenAI } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -22,6 +23,194 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+let primaryCooldownUntil = 0;
+
+async function createInteractionWithRetry(
+  ai: GoogleGenAI,
+  params: {
+    model: string;
+    input: unknown;
+    system_instruction?: string;
+    generation_config?: Record<string, unknown>;
+    response_format?: Record<string, unknown>;
+    store?: boolean;
+  }
+): Promise<{ output_text?: string }> {
+  const callModel = async (targetParams: typeof params) =>
+    (await ai.interactions.create(
+      targetParams as unknown as Parameters<GoogleGenAI["interactions"]["create"]>[0]
+    )) as { output_text?: string };
+
+  const fallbackModel = "gemini-3.5-flash-lite";
+  const shouldSkipPrimary =
+    params.model !== fallbackModel && Date.now() < primaryCooldownUntil;
+
+  if (shouldSkipPrimary) {
+    const fallbackParams = { ...params, model: fallbackModel };
+    delete fallbackParams.generation_config;
+    return await callModel(fallbackParams);
+  }
+
+  try {
+    // Guard against slow SDK internal 429/503 backoff hanging past proxy timeouts
+    return await Promise.race([
+      callModel(params),
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error("PRIMARY_MODEL_TIMEOUT")), 12000)
+      ),
+    ]);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isQuotaOrUnavailable =
+      msg.includes("429") ||
+      msg.includes("Rate limit") ||
+      msg.includes("RESOURCE_EXHAUSTED") ||
+      msg.includes("503") ||
+      msg.includes("high demand") ||
+      msg.includes("UNAVAILABLE") ||
+      msg.includes("PRIMARY_MODEL_TIMEOUT");
+
+    if (isQuotaOrUnavailable && params.model !== fallbackModel) {
+      primaryCooldownUntil = Date.now() + (msg.includes("429") ? 10 * 60 * 1000 : 2 * 60 * 1000);
+      const fallbackParams = { ...params, model: fallbackModel };
+      delete fallbackParams.generation_config;
+      return await callModel(fallbackParams);
+    }
+
+    throw err;
+  }
+}
+
+function safeParseAiJson<T>(raw: string): T {
+  const trimmed = raw.trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  try {
+    return JSON.parse(unfenced) as T;
+  } catch {
+    const firstBrace = unfenced.indexOf("{");
+    const lastBrace = unfenced.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(unfenced.slice(firstBrace, lastBrace + 1)) as T;
+    }
+    throw new Error("The AI model returned an invalid JSON structure. Please try again.");
+  }
+}
+
+function mapGeminiError(err: unknown, fallback: string): { status: number; message: string } {
+  const rawMessage = err instanceof Error ? err.message : fallback;
+  if (rawMessage.includes("GEMINI_API_KEY")) {
+    return { status: 500, message: rawMessage };
+  }
+  if (rawMessage.includes("API_KEY_INVALID") || rawMessage.includes("PERMISSION_DENIED")) {
+    return {
+      status: 403,
+      message: "Gemini API key is invalid or lacks permission. Please verify it in Settings > Secrets.",
+    };
+  }
+  if (rawMessage.includes("RESOURCE_EXHAUSTED") || rawMessage.includes("429")) {
+    return {
+      status: 429,
+      message: "AI request quota temporarily reached. Please wait a moment and try again.",
+    };
+  }
+  return { status: 502, message: rawMessage || fallback };
+}
+
+function decodeXmlText(xml: string): string {
+  const paragraphs = xml.match(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/g) ?? [];
+  const lines = paragraphs
+    .map((p) =>
+      Array.from(p.matchAll(/<a:t\b[^>]*>([\s\S]*?)<\/a:t>/g))
+        .map((m) =>
+          m[1]
+            .replace(/&amp;/g, "&")
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&quot;/g, '"')
+            .replace(/&apos;/g, "'")
+        )
+        .join("")
+        .replace(/\s+/g, " ")
+        .trim()
+    )
+    .filter(Boolean);
+  return lines.join("\n");
+}
+
+type ContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; mime_type: string; data: string }
+  | { type: "document"; mime_type: string; data: string };
+
+async function buildContentBlocksFromUploadedFiles(files: unknown[]): Promise<ContentBlock[]> {
+  const contentBlocks: ContentBlock[] = [];
+
+  for (const rawFile of files.slice(0, 20)) {
+    const file = rawFile as Record<string, unknown>;
+    const mime = String(file?.mimeType || "").toLowerCase();
+    const name = String(file?.name || "uploaded-file");
+    const lowerName = name.toLowerCase();
+    const base64 = typeof file?.base64 === "string" ? file.base64 : "";
+    const textContent = typeof file?.textContent === "string" ? file.textContent : "";
+
+    if ((mime === "application/pdf" || lowerName.endsWith(".pdf")) && base64) {
+      contentBlocks.push({
+        type: "document",
+        mime_type: "application/pdf",
+        data: base64,
+      });
+    } else if (mime.startsWith("image/") && base64) {
+      contentBlocks.push({
+        type: "image",
+        mime_type: mime,
+        data: base64,
+      });
+    } else if (
+      (lowerName.endsWith(".pptx") ||
+        mime.includes("officedocument.presentationml.presentation")) &&
+      base64
+    ) {
+      // Server-side fallback if raw .pptx base64 is uploaded directly
+      try {
+        const zip = await JSZip.loadAsync(Buffer.from(base64, "base64"));
+        const slideEntries = Object.keys(zip.files)
+          .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+          .sort((a, b) => {
+            const na = Number(a.match(/slide(\d+)\.xml/i)?.[1] || 0);
+            const nb = Number(b.match(/slide(\d+)\.xml/i)?.[1] || 0);
+            return na - nb;
+          });
+        const slideTexts: string[] = [];
+        for (const entry of slideEntries.slice(0, 35)) {
+          const num = Number(entry.match(/slide(\d+)\.xml/i)?.[1] || 0);
+          const xml = await zip.files[entry].async("string");
+          const txt = decodeXmlText(xml);
+          slideTexts.push(`=== SLIDE ${num} ===\n${txt || "(Visual / diagram slide)"}`);
+        }
+        if (slideTexts.length > 0) {
+          contentBlocks.push({
+            type: "text",
+            text: `Presentation "${name}":\n${slideTexts.join("\n\n").slice(0, 48000)}`,
+          });
+        }
+      } catch {
+        // Ignore malformed zip; textContent may still exist
+      }
+    } else if (textContent.trim()) {
+      contentBlocks.push({
+        type: "text",
+        text: `File "${name}":\n${textContent.slice(0, 48000)}`,
+      });
+    }
+  }
+
+  return contentBlocks;
+}
+
 const audioAi = process.env.GEMINI_API_KEY
   ? new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
@@ -32,80 +221,69 @@ const audioAi = process.env.GEMINI_API_KEY
 
 async function createServer() {
   const app = express();
-  app.use(express.json({ limit: "25mb" }));
+  app.use(express.json({ limit: "30mb" }));
+
+  app.get("/api/health", (_req, res) => {
+    res.json({
+      ok: true,
+      hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+    });
+  });
 
   app.post("/api/ai/explain-slides", async (req, res) => {
     try {
       const {
         files,
-        detailLevel = "concise",
+        detailLevel = "detailed",
         tone = "clear and educational",
+        pacing = "standard",
       } = req.body ?? {};
 
       if (!Array.isArray(files) || files.length === 0) {
-        res.status(400).json({ error: "Please upload at least one PDF, image, or text file." });
+        res
+          .status(400)
+          .json({ error: "Please upload at least one PDF, PPT/PPTX, image, or text file." });
         return;
       }
 
-      const contentBlocks: Array<
-        | { type: "text"; text: string }
-        | { type: "image"; mime_type: string; data: string }
-        | { type: "document"; mime_type: string; data: string }
-      > = [];
-
-      for (const file of files.slice(0, 12)) {
-        const mime = String(file?.mimeType || "");
-        const name = String(file?.name || "uploaded-file");
-        if (mime === "application/pdf" && typeof file?.base64 === "string" && file.base64) {
-          contentBlocks.push({
-            type: "document",
-            mime_type: "application/pdf",
-            data: file.base64,
-          });
-        } else if (
-          mime.startsWith("image/") &&
-          typeof file?.base64 === "string" &&
-          file.base64
-        ) {
-          contentBlocks.push({
-            type: "image",
-            mime_type: mime,
-            data: file.base64,
-          });
-        } else if (typeof file?.textContent === "string" && file.textContent.trim()) {
-          contentBlocks.push({
-            type: "text",
-            text: `File "${name}":\n${file.textContent.slice(0, 24000)}`,
-          });
-        }
-      }
+      const contentBlocks = await buildContentBlocksFromUploadedFiles(files);
 
       if (contentBlocks.length === 0) {
         res.status(400).json({
-          error: "Unsupported or empty file content. Upload PDF, PNG/JPG slide images, or TXT/MD files.",
+          error:
+            "Unsupported or empty file content. Upload PDF, PPTX/PPT, PNG/JPG slide images, or TXT/MD files.",
         });
         return;
       }
 
-      const depthPrompt =
-        detailLevel === "detailed"
-          ? "Provide thorough, clear spoken narration (45-70 words per slide) explaining every key concept and takeaway."
-          : "Provide concise, punchy spoken narration (20-35 words per slide) summarizing the core takeaway.";
+      const isShortPacing = pacing === "short";
+      const depthPrompt = isShortPacing
+        ? "Short Explainer Video Pacing: Keep each slide's spoken narration ultra-crisp and punchy (12-22 words per slide, ~4-6 seconds speaking time) so slides change smoothly and quickly like an AI explainer short video, while still providing a clear 2-3 sentence written explanation and diagramExplanation."
+        : detailLevel === "detailed"
+          ? "Provide a thorough, clear explanation (3-5 sentences) in simple English plus a natural spoken narration script (40-65 words per slide) covering every key concept, formula, circuit, or diagram."
+          : "Provide a clear, easy-to-follow explanation (2-3 sentences) in simple English plus concise spoken narration (20-35 words per slide) summarizing the slide and any diagram.";
 
       contentBlocks.push({
         type: "text",
-        text: `Analyze the uploaded presentation/document and explain it slide by slide (or section by section if it is a continuous document).
+        text: `Read the uploaded presentation (PDF, PPT/PPTX slides, images, or notes) and analyze EVERY slide/page individually in sequential order (1, 2, 3, ...). Do not skip slides or combine multiple slides into one item.
 Tone: ${String(tone)}.
+Language & Clarity: Simple, clear English that a student or non-specialist can easily understand.
+Visuals & Technical Content: Carefully inspect any diagrams, circuit schematics, block diagrams, flowcharts, charts, graphs, equations, tables, and technical terms on each slide. Explain how the parts connect or work together in diagramExplanation. If a slide has no diagram/image/chart, set diagramExplanation to "No diagram on this slide."
 ${depthPrompt}
-Return each slide in sequential order with a short slideTitle, 2-4 concise keyPoints, natural spoken narration ready for text-to-speech voiceover (no brackets or stage cues), and estimated durationSeconds (between 4 and 20).`,
+Return structured JSON with:
+- deckTitle: short 3-6 word title
+- slides: array with one entry per slide containing slideNumber, slideTitle, explanation, diagramExplanation, keyPoints (2-4 concise bullet points), narration (clean spoken voiceover script without stage cues or brackets), and durationSeconds (${isShortPacing ? "between 3.5 and 7" : "between 5 and 22"}).`,
       });
 
       const ai = getGeminiClient();
-      const interaction = await ai.interactions.create({
+      const interaction = await createInteractionWithRetry(ai, {
         model: "gemini-4-hydrogen",
         input: contentBlocks,
         system_instruction:
-          "You are an expert presentation coach and educator. Break uploaded documents or slide images into a clear, sequential slide-by-slide explanation.",
+          "You are an expert educator and technical presentation explainer. Break every slide of uploaded PDFs, PowerPoint decks, or slide images into crystal-clear simple English explanations, including thorough analysis of diagrams, images, circuits, and technical content. Always output valid JSON matching the requested schema.",
+        generation_config: {
+          thinking_level: "medium",
+        },
         store: false,
         response_format: {
           type: "text",
@@ -121,16 +299,30 @@ Return each slide in sequential order with a short slideTitle, 2-4 concise keyPo
                   properties: {
                     slideNumber: { type: "integer" },
                     slideTitle: { type: "string" },
+                    explanation: {
+                      type: "string",
+                      description: "Detailed explanation of the slide content in simple English.",
+                    },
+                    diagramExplanation: {
+                      type: "string",
+                      description:
+                        "Explanation of diagrams, circuits, images, charts, or technical visuals on this slide.",
+                    },
                     keyPoints: {
                       type: "array",
                       items: { type: "string" },
                     },
-                    narration: { type: "string" },
+                    narration: {
+                      type: "string",
+                      description: "Natural spoken narration script ready for voiceover.",
+                    },
                     durationSeconds: { type: "number" },
                   },
                   required: [
                     "slideNumber",
                     "slideTitle",
+                    "explanation",
+                    "diagramExplanation",
                     "keyPoints",
                     "narration",
                     "durationSeconds",
@@ -149,26 +341,43 @@ Return each slide in sequential order with a short slideTitle, 2-4 concise keyPo
         return;
       }
 
-      const parsed = JSON.parse(raw) as {
+      const parsed = safeParseAiJson<{
         deckTitle?: string;
         slides?: Array<{
-          slideNumber: number;
-          slideTitle: string;
-          keyPoints: string[];
-          narration: string;
-          durationSeconds: number;
+          slideNumber?: number;
+          slideTitle?: string;
+          explanation?: string;
+          diagramExplanation?: string;
+          keyPoints?: string[];
+          narration?: string;
+          durationSeconds?: number;
         }>;
-      };
+      }>(raw);
+
+      const normalizedSlides = (Array.isArray(parsed.slides) ? parsed.slides : []).map(
+        (slide, idx) => ({
+          slideNumber: Number(slide?.slideNumber) || idx + 1,
+          slideTitle: String(slide?.slideTitle || `Slide ${idx + 1}`),
+          explanation: String(slide?.explanation || slide?.narration || ""),
+          diagramExplanation: String(slide?.diagramExplanation || "No diagram on this slide."),
+          keyPoints: Array.isArray(slide?.keyPoints)
+            ? slide.keyPoints.map((p) => String(p)).filter(Boolean)
+            : [],
+          narration: String(slide?.narration || slide?.explanation || ""),
+          durationSeconds: Math.max(4, Math.min(30, Number(slide?.durationSeconds) || 8)),
+        })
+      );
 
       res.json({
-        deckTitle: parsed.deckTitle || "Slide Walkthrough",
-        slides: Array.isArray(parsed.slides) ? parsed.slides : [],
+        deckTitle: String(parsed.deckTitle || "Slide Walkthrough"),
+        slides: normalizedSlides,
       });
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "Failed to explain uploaded files slide by slide.";
-      const statusCode = message.includes("GEMINI_API_KEY") ? 500 : 502;
-      res.status(statusCode).json({ error: message });
+      const { status, message } = mapGeminiError(
+        err,
+        "Failed to explain uploaded files slide by slide."
+      );
+      res.status(status).json({ error: message });
     }
   });
 
@@ -185,42 +394,12 @@ Return each slide in sequential order with a short slideTitle, 2-4 concise keyPo
         return;
       }
 
-      const contentBlocks: Array<
-        | { type: "text"; text: string }
-        | { type: "image"; mime_type: string; data: string }
-        | { type: "document"; mime_type: string; data: string }
-      > = [];
-
-      for (const file of files.slice(0, 12)) {
-        const mime = String(file?.mimeType || "");
-        const name = String(file?.name || "uploaded-file");
-        if (mime === "application/pdf" && typeof file?.base64 === "string" && file.base64) {
-          contentBlocks.push({
-            type: "document",
-            mime_type: "application/pdf",
-            data: file.base64,
-          });
-        } else if (
-          mime.startsWith("image/") &&
-          typeof file?.base64 === "string" &&
-          file.base64
-        ) {
-          contentBlocks.push({
-            type: "image",
-            mime_type: mime,
-            data: file.base64,
-          });
-        } else if (typeof file?.textContent === "string" && file.textContent.trim()) {
-          contentBlocks.push({
-            type: "text",
-            text: `File "${name}":\n${file.textContent.slice(0, 24000)}`,
-          });
-        }
-      }
+      const contentBlocks = await buildContentBlocksFromUploadedFiles(files);
 
       if (contentBlocks.length === 0) {
         res.status(400).json({
-          error: "Unsupported or empty file content. Upload PDF, PNG/JPG images, or TXT/MD files.",
+          error:
+            "Unsupported or empty file content. Upload PDF, PPTX/PPT, PNG/JPG images, or TXT/MD files.",
         });
         return;
       }
@@ -239,7 +418,7 @@ Return tasks in logical execution order with priority ("High", "Medium", or "Low
       });
 
       const ai = getGeminiClient();
-      const interaction = await ai.interactions.create({
+      const interaction = await createInteractionWithRetry(ai, {
         model: "gemini-4-hydrogen",
         input: contentBlocks,
         system_instruction:
@@ -294,7 +473,7 @@ Return tasks in logical execution order with priority ("High", "Medium", or "Low
         return;
       }
 
-      const parsed = JSON.parse(raw) as {
+      const parsed = safeParseAiJson<{
         summaryTitle?: string;
         overview?: string;
         tasks?: Array<{
@@ -307,7 +486,7 @@ Return tasks in logical execution order with priority ("High", "Medium", or "Low
           narration: string;
           durationSeconds: number;
         }>;
-      };
+      }>(raw);
 
       res.json({
         summaryTitle: parsed.summaryTitle || "Task Action Plan",
@@ -315,10 +494,11 @@ Return tasks in logical execution order with priority ("High", "Medium", or "Low
         tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
       });
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "Failed to explain tasks from uploaded files.";
-      const statusCode = message.includes("GEMINI_API_KEY") ? 500 : 502;
-      res.status(statusCode).json({ error: message });
+      const { status, message } = mapGeminiError(
+        err,
+        "Failed to explain tasks from uploaded files."
+      );
+      res.status(status).json({ error: message });
     }
   });
 
@@ -409,7 +589,7 @@ Return tasks in logical execution order with priority ("High", "Medium", or "Low
       const targetWords = Math.round((safeDuration / 60) * 145);
 
       const ai = getGeminiClient();
-      const interaction = await ai.interactions.create({
+      const interaction = await createInteractionWithRetry(ai, {
         model: "gemini-4-hydrogen",
         input: `Write a spoken video voiceover script about: "${topic.trim()}".
 Tone: ${String(tone)}.
@@ -469,7 +649,7 @@ Write natural, conversational spoken sentences ready for text-to-speech synthesi
       }
 
       const ai = getGeminiClient();
-      const interaction = await ai.interactions.create({
+      const interaction = await createInteractionWithRetry(ai, {
         model: "gemini-4-hydrogen",
         input: `Split the following narration into short, natural video subtitle captions (at most ${Math.max(3, Math.min(12, Number(maxWordsPerLine) || 6))} words per caption) and estimate natural speaking duration in seconds for each caption:
 "${text.trim()}"`,
@@ -504,15 +684,13 @@ Write natural, conversational spoken sentences ready for text-to-speech synthesi
         res.status(502).json({ error: "Empty response from AI subtitle generator." });
         return;
       }
-      const parsed = JSON.parse(raw) as {
+      const parsed = safeParseAiJson<{
         captions?: Array<{ text: string; duration: number }>;
-      };
+      }>(raw);
       res.json({ captions: parsed.captions ?? [] });
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "Failed to generate AI subtitles.";
-      const statusCode = message.includes("GEMINI_API_KEY") ? 500 : 502;
-      res.status(statusCode).json({ error: message });
+      const { status, message } = mapGeminiError(err, "Failed to generate AI subtitles.");
+      res.status(status).json({ error: message });
     }
   });
 
@@ -520,7 +698,7 @@ Write natural, conversational spoken sentences ready for text-to-speech synthesi
     try {
       const { prompt = "Cinematic storytelling", currentTitle = "" } = req.body ?? {};
       const ai = getGeminiClient();
-      const interaction = await ai.interactions.create({
+      const interaction = await createInteractionWithRetry(ai, {
         model: "gemini-4-hydrogen",
         input: `Recommend a cohesive video color grade and a short punchy on-screen hook title for this video context:
 Context / Script: "${String(prompt).slice(0, 600)}"
@@ -560,12 +738,13 @@ Project Title: "${String(currentTitle).slice(0, 80)}"`,
         res.status(502).json({ error: "Empty response from AI look generator." });
         return;
       }
-      res.json(JSON.parse(raw));
+      res.json(safeParseAiJson<Record<string, unknown>>(raw));
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "Failed to generate AI color & title preset.";
-      const statusCode = message.includes("GEMINI_API_KEY") ? 500 : 502;
-      res.status(statusCode).json({ error: message });
+      const { status, message } = mapGeminiError(
+        err,
+        "Failed to generate AI color & title preset."
+      );
+      res.status(status).json({ error: message });
     }
   });
 
@@ -592,7 +771,7 @@ Project Title: "${String(currentTitle).slice(0, 80)}"`,
       }));
 
       const ai = getGeminiClient();
-      const interaction = await ai.interactions.create({
+      const interaction = await createInteractionWithRetry(ai, {
         model: "gemini-4-hydrogen",
         input: `Choreograph motion animations for these timeline clips and title overlay.
 Creative Prompt: "${String(prompt).slice(0, 500)}"
@@ -661,13 +840,37 @@ Also pick textAnimation from: "none", "fade-up", "pop-in", "typewriter", "slide-
         return;
       }
 
-      res.json(JSON.parse(raw));
+      res.json(safeParseAiJson<Record<string, unknown>>(raw));
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "Failed to generate AI animations.";
-      const statusCode = message.includes("GEMINI_API_KEY") ? 500 : 502;
-      res.status(statusCode).json({ error: message });
+      const { status, message } = mapGeminiError(err, "Failed to generate AI animations.");
+      res.status(status).json({ error: message });
     }
+  });
+
+  // Always return JSON for unknown /api routes (never fall through to Vite HTML)
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+
+  // Global Express JSON error handler (catches 413 Payload Too Large, invalid JSON syntax, etc.)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const errObj = err as { status?: number; statusCode?: number; type?: string; message?: string };
+    const status = errObj?.status || errObj?.statusCode || 500;
+    let message = errObj?.message || "Unexpected server error.";
+    if (errObj?.type === "entity.too.large" || status === 413) {
+      message = "Uploaded file payload is too large. Please upload files under 20 MB.";
+    } else if (errObj?.type === "entity.parse.failed" || err instanceof SyntaxError) {
+      message = "Malformed JSON request body.";
+    }
+    if (req.originalUrl.startsWith("/api") || req.path.startsWith("/api")) {
+      res.status(status).json({ error: message });
+      return;
+    }
+    res.status(status).json({ error: message });
   });
 
   if (!isProduction) {

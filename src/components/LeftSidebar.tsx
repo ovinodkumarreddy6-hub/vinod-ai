@@ -35,10 +35,17 @@ import type {
   TaskExplanation,
   TextAnimationPreset,
   TimelineClip,
+  TransitionType,
 } from "../types/editor";
 import { ANIMATION_PRESETS, TEXT_ANIMATIONS } from "../utils/animationMath";
 import { MUSIC_PRESETS, audioEngine, speakText, stopSpeech } from "../utils/audioEngine";
 import { formatTimecode } from "../utils/formatters";
+import {
+  compressImageBlobToJpegBase64,
+  extractLegacyPptText,
+  extractPptxSlides,
+} from "../utils/pptxParser";
+import { postJson } from "../utils/safeFetch";
 import { renderSlideCardDataUrl, renderTaskCardDataUrl } from "../utils/slideRenderer";
 
 interface LeftSidebarProps {
@@ -99,7 +106,12 @@ interface LeftSidebarProps {
     deckTitle: string,
     slides: Array<SlideExplanation & { resolvedUrl: string }>,
     syncSubtitles: boolean,
-    itemLabel?: "Slide" | "Task"
+    itemLabel?: "Slide" | "Task",
+    options?: {
+      autoPlay?: boolean;
+      transitionStyle?: TransitionType | "auto";
+      pacingMode?: "short" | "standard";
+    }
   ) => void;
   onAddSingleSlideToTimeline: (
     slide: SlideExplanation & { resolvedUrl: string },
@@ -205,7 +217,7 @@ export function LeftSidebar({
   const [manualEasing, setManualEasing] = useState<ClipAnimation["easing"]>("smooth");
 
   // Slides & Tasks AI state
-  const [fileExplainMode, setFileExplainMode] = useState<"slides" | "tasks">("tasks");
+  const [fileExplainMode, setFileExplainMode] = useState<"slides" | "tasks">("slides");
   const [slideFiles, setSlideFiles] = useState<
     Array<{
       id: string;
@@ -215,10 +227,15 @@ export function LeftSidebar({
       base64?: string;
       textContent?: string;
       previewUrl?: string;
+      slideNumber?: number;
     }>
   >([]);
   const [slideDetailLevel, setSlideDetailLevel] = useState<"concise" | "detailed">("concise");
   const [slideTone, setSlideTone] = useState<string>("clear and educational");
+  const [slideVideoPacing, setSlideVideoPacing] = useState<"short" | "standard">("short");
+  const [slideTransitionStyle, setSlideTransitionStyle] = useState<TransitionType | "auto">(
+    "auto"
+  );
   const [taskLanguage, setTaskLanguage] = useState<string>("English");
   const [isExplainingSlides, setIsExplainingSlides] = useState(false);
   const [isBuildingSlides, setIsBuildingSlides] = useState(false);
@@ -355,20 +372,16 @@ export function LeftSidebar({
     setIsSynthesizingAi(true);
     setAiVoiceError("");
     try {
-      const res = await fetch("/api/ai/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{ audioBase64: string; mimeType?: string }>(
+        "/api/ai/tts",
+        {
           text: voiceoverText,
           voice: aiVoice,
           language: aiLang,
           style: aiStyle,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to convert text to voice.");
-      }
+        },
+        "Failed to convert text to voice."
+      );
 
       const binary = atob(data.audioBase64);
       const bytes = new Uint8Array(binary.length);
@@ -403,19 +416,15 @@ export function LeftSidebar({
     setIsGeneratingScript(true);
     setScriptError("");
     try {
-      const res = await fetch("/api/ai/script", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{ title?: string; script?: string }>(
+        "/api/ai/script",
+        {
           topic: topicPrompt,
           tone: scriptTone,
           durationSeconds: scriptDuration,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to generate script.");
-      }
+        },
+        "Failed to generate script."
+      );
       if (data.script) {
         onScriptTextChange(data.script);
       }
@@ -451,7 +460,7 @@ export function LeftSidebar({
   const handleSelectSlideFiles = async (files: FileList | File[]) => {
     setSlidesError("");
     setSlidesStatus("");
-    const list = Array.from(files).slice(0, 12);
+    const list = Array.from(files).slice(0, 15);
     const parsed: typeof slideFiles = [];
 
     for (const file of list) {
@@ -462,6 +471,12 @@ export function LeftSidebar({
       const id = `${file.name}-${file.size}-${Math.random().toString(36).slice(2, 7)}`;
 
       if (file.type === "application/pdf" || lower.endsWith(".pdf")) {
+        if (file.size > 18 * 1024 * 1024) {
+          setSlidesError(
+            `"${file.name}" is ${sizeLabel}. Please upload PDFs under 18 MB (or split into smaller sections).`
+          );
+          continue;
+        }
         const base64 = await readFileAsBase64(file);
         parsed.push({
           id,
@@ -470,15 +485,64 @@ export function LeftSidebar({
           sizeLabel,
           base64,
         });
+      } else if (
+        lower.endsWith(".pptx") ||
+        file.type.includes("officedocument.presentationml.presentation")
+      ) {
+        setFileExplainMode("slides");
+        try {
+          const pptx = await extractPptxSlides(file);
+          parsed.push({
+            id,
+            name: `${file.name} (${pptx.slideCount} slides)`,
+            mimeType: "text/plain",
+            sizeLabel,
+            textContent: pptx.textContent,
+          });
+          for (const img of pptx.images) {
+            parsed.push({
+              id: `${id}-s${img.slideNumber}-${Math.random().toString(36).slice(2, 5)}`,
+              name: img.name,
+              mimeType: img.mimeType,
+              sizeLabel: "Diagram",
+              base64: img.base64,
+              previewUrl: img.previewUrl,
+              slideNumber: img.slideNumber,
+            });
+          }
+          setSlidesStatus(
+            `Loaded ${pptx.slideCount} slide(s) and ${pptx.images.length} embedded diagram(s) from ${file.name}. Click "Explain Slide by Slide" below.`
+          );
+        } catch (err: unknown) {
+          setSlidesError(
+            err instanceof Error ? err.message : `Could not read "${file.name}".`
+          );
+        }
+      } else if (lower.endsWith(".ppt") || file.type === "application/vnd.ms-powerpoint") {
+        setFileExplainMode("slides");
+        try {
+          const extracted = await extractLegacyPptText(file);
+          parsed.push({
+            id,
+            name: file.name,
+            mimeType: "text/plain",
+            sizeLabel,
+            textContent: extracted,
+          });
+        } catch (err: unknown) {
+          setSlidesError(
+            err instanceof Error ? err.message : `Could not read "${file.name}".`
+          );
+        }
       } else if (file.type.startsWith("image/")) {
-        const base64 = await readFileAsBase64(file);
+        const compressed = await compressImageBlobToJpegBase64(file, 1400, 0.84);
         parsed.push({
           id,
           name: file.name,
-          mimeType: file.type,
+          mimeType: compressed.mimeType,
           sizeLabel,
-          base64,
-          previewUrl: URL.createObjectURL(file),
+          base64: compressed.base64,
+          previewUrl: compressed.previewUrl,
         });
       } else if (
         file.type.startsWith("text/") ||
@@ -497,26 +561,28 @@ export function LeftSidebar({
         });
       } else {
         setSlidesError(
-          `"${file.name}" is not supported directly. Upload PDF, slide images (PNG/JPG/WebP), or TXT/MD files.`
+          `"${file.name}" is not supported. Upload PDF, PPT/PPTX, slide images (PNG/JPG/WebP), or TXT/MD files.`
         );
       }
     }
 
     if (parsed.length > 0) {
-      setSlideFiles((prev) => [...prev, ...parsed].slice(0, 12));
+      setSlideFiles((prev) => [...prev, ...parsed].slice(0, 20));
     }
   };
 
-  const handleExplainSlides = async () => {
+  const handleExplainSlides = async (autoBuildAndPlay = false) => {
     if (slideFiles.length === 0) return;
     setIsExplainingSlides(true);
     setSlidesError("");
     setSlidesStatus("");
     try {
-      const res = await fetch("/api/ai/explain-slides", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{
+        deckTitle?: string;
+        slides?: SlideExplanation[];
+      }>(
+        "/api/ai/explain-slides",
+        {
           files: slideFiles.map((f) => ({
             name: f.name,
             mimeType: f.mimeType,
@@ -525,30 +591,70 @@ export function LeftSidebar({
           })),
           detailLevel: slideDetailLevel,
           tone: slideTone,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to explain slides.");
-      }
+          pacing: slideVideoPacing,
+        },
+        "Failed to explain slides."
+      );
 
       const imageFiles = slideFiles.filter((f) => f.previewUrl);
-      const rawSlides = Array.isArray(data.slides)
-        ? (data.slides as SlideExplanation[])
-        : [];
-      const enriched = rawSlides.map((slide, idx) => ({
-        ...slide,
-        imageUrl:
+      const rawSlides = Array.isArray(data.slides) ? data.slides : [];
+      if (rawSlides.length === 0) {
+        throw new Error(
+          "No slides could be extracted from the uploaded file. Please try another PDF, PPTX, or slide image."
+        );
+      }
+
+      const enriched = rawSlides.map((slide, idx) => {
+        const matchedByNum = imageFiles.find(
+          (img) => img.slideNumber && img.slideNumber === slide.slideNumber
+        );
+        const fallbackImage =
           imageFiles.length === rawSlides.length
             ? imageFiles[idx]?.previewUrl
             : imageFiles.length === 1 && rawSlides.length === 1
               ? imageFiles[0]?.previewUrl
-              : undefined,
-      }));
+              : undefined;
+        return {
+          ...slide,
+          imageUrl: matchedByNum?.previewUrl || fallbackImage,
+        };
+      });
 
-      setDeckTitle(String(data.deckTitle || "Slide Walkthrough"));
+      const resolvedTitle = String(data.deckTitle || "Slide Walkthrough");
+      setDeckTitle(resolvedTitle);
       setExplainedSlides(enriched);
-      setSlidesStatus(`Explained ${enriched.length} slide(s).`);
+
+      if (autoBuildAndPlay) {
+        setIsBuildingSlides(true);
+        try {
+          const resolvedSlides = await Promise.all(
+            enriched.map(async (slide) => ({
+              ...slide,
+              resolvedUrl:
+                slide.imageUrl ||
+                (await renderSlideCardDataUrl(slide, resolvedTitle || "Presentation")),
+            }))
+          );
+          onBuildSlidesOnTimeline(
+            resolvedTitle,
+            resolvedSlides,
+            syncSlideSubtitles,
+            "Slide",
+            {
+              autoPlay: true,
+              transitionStyle: slideTransitionStyle,
+              pacingMode: slideVideoPacing,
+            }
+          );
+          setSlidesStatus(
+            `Auto-playing ${resolvedSlides.length} slides with voiceover, captions & transitions.`
+          );
+        } finally {
+          setIsBuildingSlides(false);
+        }
+      } else {
+        setSlidesStatus(`Explained ${enriched.length} slide(s).`);
+      }
     } catch (err: unknown) {
       setSlidesError(
         err instanceof Error ? err.message : "Could not explain uploaded files."
@@ -573,10 +679,16 @@ export function LeftSidebar({
       onBuildSlidesOnTimeline(
         deckTitle || "Slide Presentation",
         resolvedSlides,
-        syncSlideSubtitles
+        syncSlideSubtitles,
+        "Slide",
+        {
+          autoPlay: true,
+          transitionStyle: slideTransitionStyle,
+          pacingMode: slideVideoPacing,
+        }
       );
       setSlidesStatus(
-        `Added ${resolvedSlides.length} explained slides, voiceover, and captions to the timeline.`
+        `Playing ${resolvedSlides.length} auto-advancing slides with voiceover, captions & transitions.`
       );
     } finally {
       setIsBuildingSlides(false);
@@ -605,16 +717,45 @@ export function LeftSidebar({
     });
   };
 
+  const handlePlayAllSlidesSequential = (startIndex = 0) => {
+    if (explainedSlides.length === 0) return;
+    if (speakingSlideNum !== null && startIndex === 0) {
+      stopSpeech();
+      setSpeakingSlideNum(null);
+      return;
+    }
+    const slide = explainedSlides[startIndex];
+    if (!slide) {
+      setSpeakingSlideNum(null);
+      return;
+    }
+    setSpeakingTaskNum(null);
+    setSpeakingSlideNum(slide.slideNumber);
+    speakText({
+      text: `Slide ${slide.slideNumber}: ${slide.slideTitle}. ${slide.narration}`,
+      onEnd: () => {
+        if (startIndex + 1 < explainedSlides.length) {
+          handlePlayAllSlidesSequential(startIndex + 1);
+        } else {
+          setSpeakingSlideNum(null);
+        }
+      },
+    });
+  };
+
   const handleExplainTasks = async () => {
     if (slideFiles.length === 0) return;
     setIsExplainingSlides(true);
     setSlidesError("");
     setSlidesStatus("");
     try {
-      const res = await fetch("/api/ai/explain-tasks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{
+        summaryTitle?: string;
+        overview?: string;
+        tasks?: TaskExplanation[];
+      }>(
+        "/api/ai/explain-tasks",
+        {
           files: slideFiles.map((f) => ({
             name: f.name,
             mimeType: f.mimeType,
@@ -623,16 +764,11 @@ export function LeftSidebar({
           })),
           detailLevel: slideDetailLevel,
           language: taskLanguage,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to explain tasks.");
-      }
+        },
+        "Failed to explain tasks."
+      );
 
-      const rawTasks = Array.isArray(data.tasks)
-        ? (data.tasks as TaskExplanation[])
-        : [];
+      const rawTasks = Array.isArray(data.tasks) ? data.tasks : [];
       setTaskSummaryTitle(String(data.summaryTitle || "Task Action Plan"));
       setTaskOverview(String(data.overview || ""));
       setExplainedTasks(rawTasks);
@@ -712,10 +848,21 @@ export function LeftSidebar({
     setIsAnimatingAI(true);
     setAnimError("");
     try {
-      const res = await fetch("/api/ai/animate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const data = await postJson<{
+        planName?: string;
+        summary?: string;
+        textAnimation?: TextAnimationPreset;
+        clipAnimations?: Array<{
+          clipId: string;
+          preset: ClipAnimationPreset;
+          intensity: number;
+          speed: number;
+          easing: ClipAnimation["easing"];
+          reason: string;
+        }>;
+      }>(
+        "/api/ai/animate",
+        {
           prompt: animPrompt,
           energy: animEnergy,
           textOverlayText,
@@ -726,23 +873,11 @@ export function LeftSidebar({
             clipKind: c.clipKind,
             duration: c.duration,
           })),
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Could not generate AI animations.");
-      }
+        },
+        "Could not generate AI animations."
+      );
 
-      const rawAnims = Array.isArray(data.clipAnimations)
-        ? (data.clipAnimations as Array<{
-            clipId: string;
-            preset: ClipAnimationPreset;
-            intensity: number;
-            speed: number;
-            easing: ClipAnimation["easing"];
-            reason: string;
-          }>)
-        : [];
+      const rawAnims = Array.isArray(data.clipAnimations) ? data.clipAnimations : [];
 
       onApplyAIChoreography(
         rawAnims.map((item) => ({
@@ -1060,27 +1195,12 @@ export function LeftSidebar({
                 File Explainer AI
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Upload PDFs, images, or notes to explain tasks or slides
+                Upload PDF, PPT/PPTX, slide images, or notes to explain tasks or slides
               </p>
             </div>
 
             {/* Mode Switcher */}
             <div className="grid grid-cols-2 gap-1 p-1 bg-[#0b0d11] rounded-md border border-white/8">
-              <button
-                type="button"
-                onClick={() => {
-                  setFileExplainMode("tasks");
-                  setSlidesError("");
-                  setSlidesStatus("");
-                }}
-                className={`py-1.5 px-2 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                  fileExplainMode === "tasks"
-                    ? "bg-[#1b202b] text-cyan-300"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                Explain Tasks
-              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1095,6 +1215,21 @@ export function LeftSidebar({
                 }`}
               >
                 Slide by Slide
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFileExplainMode("tasks");
+                  setSlidesError("");
+                  setSlidesStatus("");
+                }}
+                className={`py-1.5 px-2 rounded text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  fileExplainMode === "tasks"
+                    ? "bg-[#1b202b] text-cyan-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                Explain Tasks
               </button>
             </div>
 
@@ -1130,13 +1265,13 @@ export function LeftSidebar({
                 Drop file or click to upload
               </span>
               <span className="text-[11px] text-slate-400">
-                PDF · PNG / JPG · TXT / MD / CSV
+                PDF · PPT / PPTX · PNG / JPG · TXT / MD
               </span>
               <input
                 ref={slideInputRef}
                 type="file"
                 multiple
-                accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,.json,application/pdf,image/*,text/*"
+                accept=".pdf,.ppt,.pptx,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,.json,application/pdf,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation,image/*,text/*"
                 className="hidden"
                 onChange={(e) => {
                   if (e.target.files?.length) {
@@ -1256,27 +1391,86 @@ export function LeftSidebar({
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() =>
-                void (fileExplainMode === "tasks"
-                  ? handleExplainTasks()
-                  : handleExplainSlides())
-              }
-              disabled={slideFiles.length === 0 || isExplainingSlides}
-              className="w-full py-2 px-4 rounded-md bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors"
-            >
-              <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>
-                {isExplainingSlides
-                  ? fileExplainMode === "tasks"
-                    ? "Extracting Tasks..."
-                    : "Analyzing Slides..."
-                  : fileExplainMode === "tasks"
-                    ? "Explain Tasks from File"
-                    : "Explain Slide by Slide"}
-              </span>
-            </button>
+            {fileExplainMode === "slides" && (
+              <div className="grid grid-cols-2 gap-2">
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="slide-pacing" className="text-xs text-slate-400">
+                    Video Pacing
+                  </label>
+                  <select
+                    id="slide-pacing"
+                    value={slideVideoPacing}
+                    onChange={(e) =>
+                      setSlideVideoPacing(e.target.value as "short" | "standard")
+                    }
+                    className="bg-[#161a23] border border-white/10 rounded-md px-2 py-1.5 text-xs text-slate-200 focus:outline-none"
+                  >
+                    <option value="short">Short Video (Fast)</option>
+                    <option value="standard">Standard Explainer</option>
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label htmlFor="slide-transition" className="text-xs text-slate-400">
+                    Slide Switch
+                  </label>
+                  <select
+                    id="slide-transition"
+                    value={slideTransitionStyle}
+                    onChange={(e) =>
+                      setSlideTransitionStyle(e.target.value as TransitionType | "auto")
+                    }
+                    className="bg-[#161a23] border border-white/10 rounded-md px-2 py-1.5 text-xs text-slate-200 focus:outline-none"
+                  >
+                    <option value="auto">Auto Mix</option>
+                    <option value="crossfade">Crossfade</option>
+                    <option value="slide-left">Slide Left</option>
+                    <option value="zoom-in">Zoom In</option>
+                    <option value="none">Direct Cut</option>
+                  </select>
+                </div>
+              </div>
+            )}
+
+            {fileExplainMode === "slides" ? (
+              <div className="flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleExplainSlides(true)}
+                  disabled={slideFiles.length === 0 || isExplainingSlides || isBuildingSlides}
+                  className="w-full py-2 px-4 rounded-md bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                  <span>
+                    {isExplainingSlides || isBuildingSlides
+                      ? "Creating Auto Slide Video..."
+                      : "Auto Explain & Play Short Video"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExplainSlides(false)}
+                  disabled={slideFiles.length === 0 || isExplainingSlides || isBuildingSlides}
+                  className="w-full py-1.5 px-3 rounded-md bg-[#1a1f2b] hover:bg-[#232938] border border-white/10 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors"
+                >
+                  <Wand2 className="w-3.5 h-3.5 text-cyan-400" aria-hidden="true" />
+                  <span>
+                    {isExplainingSlides ? "Analyzing Slides..." : "Explain Slide by Slide"}
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleExplainTasks()}
+                disabled={slideFiles.length === 0 || isExplainingSlides}
+                className="w-full py-2 px-4 rounded-md bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer transition-colors"
+              >
+                <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>
+                  {isExplainingSlides ? "Extracting Tasks..." : "Explain Tasks from File"}
+                </span>
+              </button>
+            )}
 
             {slidesError && (
               <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-md p-2.5">
@@ -1469,6 +1663,23 @@ export function LeftSidebar({
                   </button>
                   <button
                     type="button"
+                    onClick={() => handlePlayAllSlidesSequential(0)}
+                    className="w-full py-1.5 px-3 rounded-md bg-[#1a1f2b] hover:bg-[#232938] border border-white/10 text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    {speakingSlideNum !== null ? (
+                      <>
+                        <Square className="w-3 h-3 text-amber-400" />
+                        <span>Stop Slide Playback (Slide {speakingSlideNum})</span>
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>Listen to All Slides Sequentially</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       const combined = explainedSlides
                         .map((s) => s.narration.trim())
@@ -1485,6 +1696,10 @@ export function LeftSidebar({
                 <div className="flex flex-col gap-2.5">
                   {explainedSlides.map((slide) => {
                     const isSpeakingThis = speakingSlideNum === slide.slideNumber;
+                    const hasDiagramText =
+                      Boolean(slide.diagramExplanation?.trim()) &&
+                      !/^no diagram/i.test(slide.diagramExplanation!.trim()) &&
+                      !/^none\.?$/i.test(slide.diagramExplanation!.trim());
                     return (
                       <div
                         key={slide.slideNumber}
@@ -1501,29 +1716,51 @@ export function LeftSidebar({
                           </div>
                         </div>
 
+                        {slide.explanation && (
+                          <p className="text-[11px] text-slate-300 leading-relaxed">
+                            {slide.explanation}
+                          </p>
+                        )}
+
+                        {hasDiagramText && (
+                          <div className="rounded bg-cyan-400/6 border border-cyan-400/20 px-2 py-1.5">
+                            <p className="text-[10px] font-semibold text-cyan-300 uppercase tracking-wide">
+                              Diagram / Visual Breakdown
+                            </p>
+                            <p className="text-[11px] text-slate-300 leading-relaxed mt-0.5">
+                              {slide.diagramExplanation}
+                            </p>
+                          </div>
+                        )}
+
                         {slide.keyPoints.length > 0 && (
                           <ul className="flex flex-col gap-0.5 pl-3 list-disc text-[11px] text-slate-400">
-                            {slide.keyPoints.slice(0, 3).map((pt, i) => (
+                            {slide.keyPoints.slice(0, 4).map((pt, i) => (
                               <li key={i}>{pt}</li>
                             ))}
                           </ul>
                         )}
 
-                        <textarea
-                          rows={3}
-                          value={slide.narration}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setExplainedSlides((prev) =>
-                              prev.map((item) =>
-                                item.slideNumber === slide.slideNumber
-                                  ? { ...item, narration: val }
-                                  : item
-                              )
-                            );
-                          }}
-                          className="w-full rounded bg-[#0f1218] border border-white/10 focus:border-cyan-400/60 p-2 text-[11px] text-slate-200 leading-relaxed focus:outline-none resize-none"
-                        />
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[10px] font-medium text-slate-400">
+                            Narration Script
+                          </span>
+                          <textarea
+                            rows={3}
+                            value={slide.narration}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setExplainedSlides((prev) =>
+                                prev.map((item) =>
+                                  item.slideNumber === slide.slideNumber
+                                    ? { ...item, narration: val }
+                                    : item
+                                )
+                              );
+                            }}
+                            className="w-full rounded bg-[#0f1218] border border-white/10 focus:border-cyan-400/60 p-2 text-[11px] text-slate-200 leading-relaxed focus:outline-none resize-none"
+                          />
+                        </div>
 
                         <div className="grid grid-cols-2 gap-1.5">
                           <button
@@ -2156,18 +2393,16 @@ export function LeftSidebar({
                   setSubtitleError("");
                   setSubtitleStatus("");
                   try {
-                    const res = await fetch("/api/ai/subtitles", {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
+                    const data = await postJson<{
+                      captions?: { text: string; duration: number }[];
+                    }>(
+                      "/api/ai/subtitles",
+                      {
                         text: voiceoverText,
                         maxWordsPerLine: wordsPerCaption,
-                      }),
-                    });
-                    const data = await res.json();
-                    if (!res.ok) {
-                      throw new Error(data.error || "Failed to generate AI captions.");
-                    }
+                      },
+                      "Failed to generate AI captions."
+                    );
                     if (Array.isArray(data.captions) && data.captions.length > 0) {
                       onApplyAICaptions(data.captions);
                       setSubtitleStatus(

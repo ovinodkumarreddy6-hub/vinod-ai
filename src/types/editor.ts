@@ -19,6 +19,8 @@ export type SidebarTab =
 export interface SlideExplanation {
   slideNumber: number;
   slideTitle: string;
+  explanation?: string;
+  diagramExplanation?: string;
   keyPoints: string[];
   narration: string;
   durationSeconds: number;
