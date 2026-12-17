@@ -1,0 +1,146 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdjustments(adj) {
+      return adj is map
+        && adj.keys().hasAll(['brightness', 'contrast', 'saturation', 'blur', 'grayscale', 'opacity'])
+        && adj.keys().hasOnly(['brightness', 'contrast', 'saturation', 'blur', 'grayscale', 'opacity'])
+        && adj.brightness is number && adj.brightness >= 0 && adj.brightness <= 200
+        && adj.contrast is number && adj.contrast >= 0 && adj.contrast <= 200
+        && adj.saturation is number && adj.saturation >= 0 && adj.saturation <= 200
+        && adj.blur is number && adj.blur >= 0 && adj.blur <= 20
+        && adj.grayscale is number && adj.grayscale >= 0 && adj.grayscale <= 100
+        && adj.opacity is number && adj.opacity >= 0 && adj.opacity <= 100;
+    }
+
+    function isValidTextOverlay(ov) {
+      return ov is map
+        && ov.keys().hasAll(['enabled', 'text', 'fontSize', 'color', 'position', 'backdrop'])
+        && ov.keys().hasOnly(['enabled', 'text', 'fontSize', 'color', 'position', 'backdrop'])
+        && ov.enabled is bool
+        && ov.text is string && ov.text.size() <= 200
+        && ov.fontSize is number && ov.fontSize >= 12 && ov.fontSize <= 96
+        && ov.color is string && ov.color.size() >= 4 && ov.color.size() <= 20
+        && ov.position in ['top', 'center', 'bottom']
+        && ov.backdrop is bool;
+    }
+
+    function isValidBgEffect(bg) {
+      return bg is map
+        && bg.keys().hasAll(['enabled', 'mode', 'intensity'])
+        && bg.keys().hasOnly(['enabled', 'mode', 'intensity'])
+        && bg.enabled is bool
+        && bg.mode in ['blur', 'cutout', 'studio-dark']
+        && bg.intensity is number && bg.intensity >= 0 && bg.intensity <= 100;
+    }
+
+    function isValidNoiseReduction(nr) {
+      return nr is map
+        && nr.keys().hasAll(['enabled', 'strength'])
+        && nr.keys().hasOnly(['enabled', 'strength'])
+        && nr.enabled is bool
+        && nr.strength is number && nr.strength >= 0 && nr.strength <= 100;
+    }
+
+    function isValidProject(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'aspectRatio', 'reframeMode',
+          'scriptText', 'voiceoverText', 'adjustments', 'textOverlay',
+          'bgEffect', 'noiseReduction', 'clips', 'clipCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'aspectRatio', 'reframeMode',
+          'scriptText', 'voiceoverText', 'adjustments', 'textOverlay',
+          'bgEffect', 'noiseReduction', 'clips', 'clipCount', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.aspectRatio in ['16:9', '9:16', '1:1']
+        && data.reframeMode in ['cover', 'contain-blur']
+        && data.scriptText is string && data.scriptText.size() <= 5000
+        && data.voiceoverText is string && data.voiceoverText.size() <= 5000
+        && isValidAdjustments(data.adjustments)
+        && isValidTextOverlay(data.textOverlay)
+        && isValidBgEffect(data.bgEffect)
+        && isValidNoiseReduction(data.noiseReduction)
+        && data.clips is list && data.clips.size() <= 100
+        && (data.clips.size() == 0 || data.clips[0] is map)
+        && data.clipCount is number && data.clipCount >= 0 && data.clipCount <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      match /projects/{projectId} {
+        allow get: if isValidId(userId) && isValidId(projectId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(userId) && isValidId(projectId) && isOwner(userId)
+          && isValidProject(incoming(), userId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(projectId) && isOwner(userId)
+          && isValidProject(incoming(), userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'aspectRatio', 'reframeMode', 'scriptText', 'voiceoverText',
+            'adjustments', 'textOverlay', 'bgEffect', 'noiseReduction',
+            'clips', 'clipCount', 'updatedAt'
+          ])
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidId(projectId) && isOwner(userId);
+      }
+    }
+  }
+}

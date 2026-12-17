@@ -1,0 +1,142 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile for Editx.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "VideoProject": {
+      "title": "VideoProject",
+      "description": "Saved Editx video editing project state belonging to a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the user who owns this project.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Project display title.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "aspectRatio": {
+          "type": "string",
+          "enum": ["16:9", "9:16", "1:1"],
+          "description": "Canvas aspect ratio."
+        },
+        "reframeMode": {
+          "type": "string",
+          "enum": ["cover", "contain-blur"],
+          "description": "Reframe scaling behavior."
+        },
+        "scriptText": {
+          "type": "string",
+          "description": "Video narration script text.",
+          "maxLength": 5000
+        },
+        "voiceoverText": {
+          "type": "string",
+          "description": "Voiceover text-to-speech input.",
+          "maxLength": 5000
+        },
+        "adjustments": {
+          "type": "object",
+          "description": "Video color and filter adjustment values."
+        },
+        "textOverlay": {
+          "type": "object",
+          "description": "On-screen text overlay settings."
+        },
+        "bgEffect": {
+          "type": "object",
+          "description": "Background remover / blur settings."
+        },
+        "noiseReduction": {
+          "type": "object",
+          "description": "Audio noise reduction settings."
+        },
+        "clips": {
+          "type": "array",
+          "description": "Bounded list of timeline clips."
+        },
+        "clipCount": {
+          "type": "number",
+          "description": "Number of timeline clips."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "aspectRatio",
+        "reframeMode",
+        "scriptText",
+        "voiceoverText",
+        "adjustments",
+        "textOverlay",
+        "bgEffect",
+        "noiseReduction",
+        "clips",
+        "clipCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents keyed by user UID."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/VideoProject" },
+      "description": "Saved Editx projects owned by the parent user."
+    }
+  }
+}

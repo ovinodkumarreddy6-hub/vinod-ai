@@ -1,0 +1,6 @@
+{
+  "name": "KinoCut Studio",
+  "description": "AI-powered desktop video editing studio with multi-track timeline, voiceover synthesis, auto subtitles, and browser rendering.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
