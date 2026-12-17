@@ -68,6 +68,8 @@ async function createInteractionWithRetry(
       msg.includes("503") ||
       msg.includes("high demand") ||
       msg.includes("UNAVAILABLE") ||
+      msg.includes("404") ||
+      msg.includes("NOT_FOUND") ||
       msg.includes("PRIMARY_MODEL_TIMEOUT");
 
     if (isQuotaOrUnavailable && params.model !== fallbackModel) {
